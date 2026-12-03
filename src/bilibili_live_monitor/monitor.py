@@ -50,9 +50,11 @@ PAGE_INSPECTION_SCRIPT = '''pause => {
 # 上游会把一部分匿名连接分到几乎不下发消息的降级流，连接本身保持健康。全站广播每30秒一条、
 # 所有房间同时收到，所以用其他连接收到而本连接没收到的广播条数来识别降级流。
 DEGRADED_WINDOW_SECONDS = 105
-DEGRADED_GRACE_SECONDS = 8
+DEGRADED_GRACE_SECONDS = 12
 DEGRADED_MISSED_BROADCASTS = 2
 DEGRADED_POLL_SECONDS = 5
+DEGRADED_FREE_RECONNECTS = 3
+DEGRADED_BACKOFF_SECONDS = 30
 
 
 class DegradedStream(Exception):
@@ -454,7 +456,14 @@ class Monitor:
 
                         async def watch_degraded():
                             while True:
+                                slept = time.monotonic()
                                 await asyncio.sleep(DEGRADED_POLL_SECONDS)
+                                if time.monotonic() - slept > DEGRADED_POLL_SECONDS + DEGRADED_GRACE_SECONDS / 2:
+                                    # 事件循环卡顿会让同一条广播在各连接上的处理时刻错开，这批节拍不能再当参照。
+                                    self.broadcast_ticks.clear()
+                                    continue
+                                if len(broadcasts) >= 2:
+                                    state['degraded'] = 0
                                 if connected_at is not None and missed_broadcasts(
                                         self.broadcast_ticks, broadcasts, connected_at,
                                         time.monotonic()) >= DEGRADED_MISSED_BROADCASTS:
@@ -499,10 +508,12 @@ class Monitor:
                 except RoomNotLive:
                     raise
                 except DegradedStream:
-                    # 不计入失败次数也不退避：握手间隔已经限制了重连频率。
-                    delay = 0
+                    # 不计入失败次数。前几次立即重连，连续拿到降级流后逐步退避，免得长期占满握手队列。
+                    state['degraded'] = state.get('degraded', 0) + 1
+                    over = state['degraded'] - DEGRADED_FREE_RECONNECTS
+                    delay = min(self.settings.retry_max_delay, DEGRADED_BACKOFF_SECONDS * 2 ** (over - 1)) if over > 0 else 0
                     self.store.event('direct_stream_degraded', {
-                        'room_id': room_id, 'at_utc': iso_ms(time.time() * 1000),
+                        'room_id': room_id, 'at_utc': iso_ms(time.time() * 1000), 'consecutive': state['degraded'],
                         'connected_seconds': round(time.monotonic() - connected_at)})
                 except Exception as error:
                     state['attempts'] += 1

@@ -11,15 +11,16 @@ from bilibili_live_monitor.store import BROADCAST_COMMAND, Store
 def test_missed_broadcasts_counts_only_ticks_this_connection_should_have_seen():
     ticks = [100, 130, 160, 190, 220]
     assert missed_broadcasts(ticks, [100, 131, 159, 190, 221], 90, 230) == 0
-    assert missed_broadcasts(ticks, [], 90, 230) == 4  # 105秒窗口外的那条不算
-    assert missed_broadcasts(ticks, [], 185, 230) == 1  # 连上之前的广播不算
-    assert missed_broadcasts(ticks, [], 90, 225) == 3  # 刚发出的广播留出到达时间
-    assert missed_broadcasts(ticks, [160], 90, 230) == 3
+    assert missed_broadcasts(ticks, [], 90, 230) == 3  # 105秒窗口外的和刚发出的不算
+    assert missed_broadcasts(ticks, [], 90, 235) == 4  # 发出满12秒才要求到达
+    assert missed_broadcasts(ticks, [], 170, 230) == 1  # 连上之前的广播不算
+    assert missed_broadcasts(ticks, [160], 90, 230) == 2
+    assert missed_broadcasts(ticks, [111, 141, 171, 201], 90, 240) == 1  # 晚到12秒以内算收到
     assert missed_broadcasts([], [], 90, 230) == 0  # 没有其他连接作参照时不下结论
 
 
 async def run_rooms(tmp_path, monkeypatch, *, enabled):
-    monkeypatch.setattr(monitor_module, 'DEGRADED_GRACE_SECONDS', 0.05)
+    monkeypatch.setattr(monitor_module, 'DEGRADED_GRACE_SECONDS', 0.15)
     monkeypatch.setattr(monitor_module, 'DEGRADED_POLL_SECONDS', 0.02)
     store = Store(tmp_path / 'monitor.sqlite3')
     monitor = Monitor(Settings(data_dir=tmp_path, capture_backend='direct', direct_handshake_interval=0,
@@ -44,7 +45,7 @@ async def run_rooms(tmp_path, monkeypatch, *, enabled):
 
     async def broadcaster():
         while True:
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.5)
             for callback in list(full):
                 callback({'kind': 'raw_event', 'packet': {'cmd': BROADCAST_COMMAND, 'data': {}}})
 
@@ -56,7 +57,7 @@ async def run_rooms(tmp_path, monkeypatch, *, enabled):
         tasks.append(asyncio.create_task(monitor.capture_direct(
             {'room_id': rid, 'real_room_id': rid, 'record_mode': 'none'}, 'example')))
     try:
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(3)
         events = [e for e in store.events(0) if e['kind'] == 'direct_stream_degraded']
         rooms = {row['room_id']: row for row in store.rooms()}
         return connections, events, rooms
@@ -72,7 +73,7 @@ async def run_rooms(tmp_path, monkeypatch, *, enabled):
 async def test_degraded_connection_is_replaced_without_counting_as_failure(tmp_path, monkeypatch):
     connections, events, rooms = await run_rooms(tmp_path, monkeypatch, enabled=True)
     assert connections == {'111111': 1, '222222': 2}
-    assert len(events) == 1 and '222222' in events[0]['data']
+    assert len(events) == 1 and '222222' in events[0]['data'] and '"consecutive": 1' in events[0]['data']
     assert rooms['222222']['status'] == 'capturing' and rooms['222222']['reconnect_attempts'] == 0
 
 
