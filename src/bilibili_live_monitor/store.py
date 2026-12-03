@@ -1,7 +1,16 @@
 import json
 import sqlite3
+import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+
+# 全站下播广播约每36秒推到每条弹幕连接一次，与房间热度无关，可作消息到达率的标尺。
+BROADCAST_COMMAND = 'STOP_LIVE_ROOM_LIST'
+BROADCASTS_PER_HOUR = 100
+ARRIVAL_WINDOW_SECONDS = 600
+ARRIVAL_MIN_CONNECTED_SECONDS = 300
+HEALTH_FLUSH_SECONDS = 5
 
 
 def utc_now():
@@ -11,6 +20,9 @@ def utc_now():
 class Store:
     def __init__(self, path: Path):
         self.nickname_identity = False
+        self._health = None
+        self._health_flushed = 0.0
+        self._connected, self._broadcasts = {}, {}
         self.path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
@@ -48,6 +60,14 @@ class Store:
                      '$.received_utc',COALESCE(json_extract(data,'$.end_utc'),?)) FROM segments''',
                         (utc_now(), utc_now(), utc_now()))
         self.db.commit()
+        # 点赞汇总改为增量计数；旧库在启动时按房间一次性回填，之后读写都不再扫全表。
+        missing = [row['room_id'] for row in self.db.execute(
+            "SELECT room_id FROM rooms WHERE 'like_counts:'||room_id NOT IN (SELECT key FROM control)")]
+        for room_id in missing:
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                self.db.execute('INSERT OR IGNORE INTO control VALUES(?,?)',
+                                (f'like_counts:{room_id}', json.dumps(self._scan_likes(room_id))))
         for room in self.rooms():
             live_lanes = [lane for lane in room.get('direct_lanes', {}).values()
                           if lane['state'] not in ('stopped', 'terminal')]
@@ -92,6 +112,8 @@ class Store:
         cursor = self.db.execute(
             'INSERT INTO timeline(room_id,kind,source_key,at_utc,data) VALUES(?,?,?,?,?) ' + action,
             parameters)
+        if cursor.rowcount and data['kind'] == 'like':
+            self._count_like(data['room_id'], data.get('sender_uid'))  # 与插入同事务
         self.db.commit()
         if cursor.rowcount:
             row = self.db.execute('SELECT id,data FROM timeline WHERE room_id=? AND kind=? AND source_key=?',
@@ -118,8 +140,8 @@ class Store:
                         (json.dumps({'room_id': room_id, 'summary': self.like_summary(room_id)}, ensure_ascii=False),))
             return
         if kind in ('raw_event', 'transport'):
-            health = self.control('message_health', {})
-            current = health.setdefault(room_id, {})
+            current = self._health_state().setdefault(room_id, {})
+            changed = False
             if kind == 'raw_event':
                 packet = message['packet']
                 cursor = self.db.execute('INSERT INTO raw_events(room_id,session_id,received_utc,command,data) VALUES(?,?,?,?,?)',
@@ -131,14 +153,21 @@ class Store:
                 self._raw_like[room_id] = (message.get('_raw_token'), cursor.lastrowid, now)
                 current['last_message_utc'] = now
                 current['raw_events'] = current.get('raw_events', 0) + 1
+                if packet.get('cmd') == BROADCAST_COMMAND and room_id in self._connected:
+                    self._broadcasts.setdefault(room_id, deque()).append(time.monotonic())
             else:
+                if message['state'] != 'connected':
+                    self._connected.pop(room_id, None)
+                elif room_id not in self._connected:
+                    self._connected[room_id] = time.monotonic()
+                    self._broadcasts.pop(room_id, None)
                 changed = current.get('state') != message['state']
                 current.update(state=message['state'], state_changed_utc=now)
                 if message.get('frame_received'):
                     current['last_frame_utc'] = now
                 if changed:
                     self.event('message_transport', {'room_id': room_id, 'at_utc': now, **message})
-            self.save_control('message_health', health)
+            self.flush_health(force=changed)
             return
         if message.get('kind') in ('gift', 'entry', 'like'):
             message = dict(message)
@@ -161,11 +190,67 @@ class Store:
                 message = {**message, 'analysis_identity_basis': 'nickname'}
             self.danmaku(room_id, message)
 
-    def like_summary(self, room_id):
+    def _scan_likes(self, room_id):
         count, users = self.db.execute("SELECT count(*),count(DISTINCT json_extract(data,'$.sender_uid')) "
                                       "FROM timeline WHERE room_id=? AND kind='like'", (room_id,)).fetchone()
-        return {**self.control(f'like_total:{room_id}', {}),
-                'notifications': count, 'identified_users': users}
+        return {'notifications': count, 'identified_users': users}
+
+    def _count_like(self, room_id, sender_uid):
+        """新点赞行已插入、尚未提交时调用；用部分索引判断是否新用户，不扫该房间全部点赞。"""
+        key = f'like_counts:{room_id}'
+        counts = self.control(key)
+        if counts is None:
+            counts = self._scan_likes(room_id)
+        else:
+            counts['notifications'] += 1
+            if sender_uid is not None and self.db.execute(
+                    "SELECT count(*) FROM (SELECT 1 FROM timeline WHERE room_id=? AND kind='like' "
+                    "AND json_extract(data,'$.sender_uid')=? LIMIT 2)", (room_id, sender_uid)).fetchone()[0] == 1:
+                counts['identified_users'] += 1
+        self.db.execute('INSERT OR REPLACE INTO control VALUES(?,?)', (key, json.dumps(counts)))
+
+    def like_summary(self, room_id):
+        counts = self.control(f'like_counts:{room_id}') or self._scan_likes(room_id)
+        return {**self.control(f'like_total:{room_id}', {}), **counts}
+
+    def _health_state(self):
+        if self._health is None:
+            self._health = self.control('message_health', {})
+        return self._health
+
+    def flush_health(self, *, force=False):
+        """消息健康计数在内存维护，状态变化立即落盘，其余至多每5秒落盘一次。"""
+        now = time.monotonic()
+        if self._health is not None and (force or now - self._health_flushed >= HEALTH_FLUSH_SECONDS):
+            self._health_flushed = now
+            self.save_control('message_health', self._health)
+
+    def message_health(self):
+        """各房间消息连接状态；已连接满5分钟的房间附带最近10分钟广播到达率。"""
+        now = time.monotonic()
+        result = {}
+        for room_id, current in self._health_state().items():
+            row = dict(current)
+            since = self._connected.get(room_id)
+            if since is not None:
+                window = self._broadcasts.get(room_id, ())
+                while window and now - window[0] > ARRIVAL_WINDOW_SECONDS:
+                    window.popleft()
+                connected = now - since
+                row.update(connected_seconds=int(connected), broadcast_10m=len(window))
+                if connected >= ARRIVAL_MIN_CONNECTED_SECONDS:
+                    expected = min(connected, ARRIVAL_WINDOW_SECONDS) * BROADCASTS_PER_HOUR / 3600
+                    row['arrival_ratio'] = round(len(window) / expected, 2)
+            result[room_id] = row
+        return result
+
+    def reader(self):
+        """独立只读连接，供线程内读取快照；须在使用它的线程里创建并关闭。"""
+        view = object.__new__(Store)
+        view.path, view.nickname_identity = self.path, self.nickname_identity
+        view.db = sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)
+        view.db.row_factory = sqlite3.Row
+        return view
 
     def guard_snapshot(self, snapshot):
         with self.db:
@@ -220,6 +305,8 @@ class Store:
         return self.db.execute('SELECT COALESCE(MAX(id),0) FROM events').fetchone()[0]
 
     def close(self):
+        if getattr(self, '_health', None) is not None:
+            self.flush_health(force=True)
         self.db.close()
 
     def control(self, key, default=None):

@@ -212,9 +212,18 @@ def create_app(settings=None):
             raise HTTPException(503, '缩略图暂不可用') from error
         return Response(image, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
 
-    @app.get('/api/state', summary='获取房间与最近转写快照', response_model=StateResponse)
-    async def state():
-        return app.state.monitor.state()
+    state_lock = asyncio.Lock()
+
+    @app.get('/api/state', summary='获取房间与最近转写快照；lite=1时不含逐条消息、切片和点赞汇总',
+             response_model=StateResponse)
+    async def state(lite: bool = False):
+        monitor = app.state.monitor
+        if lite:
+            return monitor.state(lite=True)
+        # 完整快照体积大：同一时刻只在一个线程里读取和序列化，采集循环不被阻塞，请求也不会堆叠线程。
+        async with state_lock:
+            body = await asyncio.to_thread(monitor.state_json, monitor.metrics())
+        return Response(body, media_type='application/json')
 
     @app.get('/api/platform', summary='AI巡检摘要：目标、执行、候选与最近决策')
     async def platform_summary():
