@@ -32,16 +32,19 @@ def arrival_summary(health):
 
 
 async def send_arrival_alert(command):
-    with suppress(OSError, TimeoutError):
+    """返回发送命令的结果：退出码，或启动失败、超时的异常类型名。"""
+    try:
         process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         try:
-            await asyncio.wait_for(process.wait(), ARRIVAL_ALERT_TIMEOUT)
+            return await asyncio.wait_for(process.wait(), ARRIVAL_ALERT_TIMEOUT)
         finally:
             if process.returncode is None:
                 with suppress(ProcessLookupError):
                     process.kill()
                 await process.wait()
+    except (OSError, TimeoutError) as error:
+        return type(error).__name__
 
 
 class Policy(BaseModel):
@@ -132,7 +135,6 @@ class Platform:
         self.loop_lags = deque()
         self.arrival_checked = time.monotonic()
         self.arrival_low_since = None
-        self.arrival_alerted = float('-inf')
         self.closed = False
         self.suspended = False
         self.reconcile_lock = asyncio.Lock()
@@ -438,20 +440,24 @@ class Platform:
                 self.arrival_checked = now
                 with suppress(Exception):
                     if command := self.check_arrival(now):
-                        self.alert_task = asyncio.create_task(send_arrival_alert(command))
+                        self.alert_task = asyncio.create_task(self.alert(command))
+
+    async def alert(self, command):
+        self.event('message_arrival_alert', result=await send_arrival_alert(command))
 
     def check_arrival(self, now):
-        """到达率中位数连续10分钟低于60%时记一条平台事件并返回告警命令（未配置则为None）；6小时内不重复。"""
+        """到达率中位数连续10分钟低于60%时记一条平台事件并返回告警命令（未配置则为None）；6小时内不重复。now为单调时钟。"""
         summary = arrival_summary(self.store.message_health())
         if summary['measured_rooms'] < ARRIVAL_MIN_ROOMS or summary['median_ratio'] >= ARRIVAL_LOW_RATIO:
             self.arrival_low_since = None
             return None
         if self.arrival_low_since is None:
             self.arrival_low_since = now
-        if now - self.arrival_low_since < ARRIVAL_LOW_SECONDS or now - self.arrival_alerted < ARRIVAL_ALERT_COOLDOWN:
+        if (now - self.arrival_low_since < ARRIVAL_LOW_SECONDS or
+                time.time() - self.store.control('message_arrival_alerted', 0) < ARRIVAL_ALERT_COOLDOWN):
             return None
-        self.arrival_alerted = now
         self.event('message_arrival_low', **summary)
+        self.store.save_control('message_arrival_alerted', time.time())  # 落盘，进程重启不清空冷却
         if not self.settings.message_alert_command:
             return None
         return (*self.settings.message_alert_command, '--subject', 'B 站直播消息到达率偏低', '--html',

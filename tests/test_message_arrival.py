@@ -46,13 +46,23 @@ def test_like_counts_are_incremental_and_backfilled_for_old_databases(tmp_path):
     store.live_message('123456', store.items('123456')[0])  # 重放已入库的点赞不重复计数
     assert store.like_summary('123456') == {'notifications': 4, 'identified_users': 2}
     assert store.control('like_counts:123456') == {'notifications': 4, 'identified_users': 2}
-    store.db.execute("DELETE FROM control WHERE key='like_counts:123456'")  # 模拟升级前的旧库
+    store.db.execute("DELETE FROM control WHERE key LIKE 'like_counts%'")  # 模拟升级前的旧库
     store.db.commit()
     store.close()
     restored = Store(tmp_path/'monitor.sqlite3')
     assert restored.control('like_counts:123456') == {'notifications': 4, 'identified_users': 2}
-    restored.live_message('123456', like(3))
+    # 模拟回滚到旧版期间写入的点赞：有行但计数和水位都没动，再次升级后启动时补齐。
+    saved = {key: restored.control(key) for key in ('like_counts:123456', 'like_counts_upto')}
+    restored.live_message('123456', like(4))
+    for key, value in saved.items():
+        restored.save_control(key, value)
+    restored.close()
+    restored = Store(tmp_path/'monitor.sqlite3')
     assert restored.like_summary('123456') == {'notifications': 5, 'identified_users': 3}
+    restored.live_message('654321', like(1))  # 启动后才出现的房间
+    assert restored.like_summary('654321') == {'notifications': 1, 'identified_users': 1}
+    restored.live_message('123456', like(3))
+    assert restored.like_summary('123456') == {'notifications': 6, 'identified_users': 4}
     restored.close()
 
 
@@ -69,6 +79,11 @@ def test_lite_state_skips_items_and_full_state_stays_compatible(tmp_path):
     assert lite['rooms'][0]['items'] == [] and lite['rooms'][0]['segments'] == []
     assert lite['rooms'][0]['status'] == full['rooms'][0]['status']
     assert set(lite) == set(full)
+
+
+def test_alert_command_failures_are_reported():
+    assert asyncio.run(platform_module.send_arrival_alert(['/nonexistent/synthetic-notify'])) == 'FileNotFoundError'
+    assert asyncio.run(platform_module.send_arrival_alert(['/usr/bin/false'])) == 1
 
 
 def test_arrival_ratio_uses_broadcasts_since_connection(tmp_path, monkeypatch):

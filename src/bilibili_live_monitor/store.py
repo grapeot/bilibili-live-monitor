@@ -60,14 +60,18 @@ class Store:
                      '$.received_utc',COALESCE(json_extract(data,'$.end_utc'),?)) FROM segments''',
                         (utc_now(), utc_now(), utc_now()))
         self.db.commit()
-        # 点赞汇总改为增量计数；旧库在启动时按房间一次性回填，之后读写都不再扫全表。
-        missing = [row['room_id'] for row in self.db.execute(
-            "SELECT room_id FROM rooms WHERE 'like_counts:'||room_id NOT IN (SELECT key FROM control)")]
-        for room_id in missing:
+        # 点赞汇总是增量计数。like_counts_upto记录已计入的最大点赞行；旧库或回滚到旧版期间写入的点赞
+        # 在启动时按房间重算一次，之后读写都不再扫全表。
+        upto = self.control('like_counts_upto')
+        stale = [row[0] for row in self.db.execute(
+            "SELECT DISTINCT room_id FROM timeline WHERE kind='like' AND id>?", (upto or 0,))]
+        if stale or upto is None:
             with self.db:
-                self.db.execute('BEGIN IMMEDIATE')
-                self.db.execute('INSERT OR IGNORE INTO control VALUES(?,?)',
-                                (f'like_counts:{room_id}', json.dumps(self._scan_likes(room_id))))
+                for room_id in stale:
+                    self.db.execute('INSERT OR REPLACE INTO control VALUES(?,?)',
+                                    (f'like_counts:{room_id}', json.dumps(self._scan_likes(room_id))))
+                self.db.execute("INSERT OR REPLACE INTO control SELECT 'like_counts_upto',"
+                                "COALESCE(MAX(id),0) FROM timeline WHERE kind='like'")
         for room in self.rooms():
             live_lanes = [lane for lane in room.get('direct_lanes', {}).values()
                           if lane['state'] not in ('stopped', 'terminal')]
@@ -113,7 +117,7 @@ class Store:
             'INSERT INTO timeline(room_id,kind,source_key,at_utc,data) VALUES(?,?,?,?,?) ' + action,
             parameters)
         if cursor.rowcount and data['kind'] == 'like':
-            self._count_like(data['room_id'], data.get('sender_uid'))  # 与插入同事务
+            self._count_like(data['room_id'], data.get('sender_uid'), cursor.lastrowid)  # 与插入同事务
         self.db.commit()
         if cursor.rowcount:
             row = self.db.execute('SELECT id,data FROM timeline WHERE room_id=? AND kind=? AND source_key=?',
@@ -195,7 +199,7 @@ class Store:
                                       "FROM timeline WHERE room_id=? AND kind='like'", (room_id,)).fetchone()
         return {'notifications': count, 'identified_users': users}
 
-    def _count_like(self, room_id, sender_uid):
+    def _count_like(self, room_id, sender_uid, row_id):
         """新点赞行已插入、尚未提交时调用；用部分索引判断是否新用户，不扫该房间全部点赞。"""
         key = f'like_counts:{room_id}'
         counts = self.control(key)
@@ -207,7 +211,8 @@ class Store:
                     "SELECT count(*) FROM (SELECT 1 FROM timeline WHERE room_id=? AND kind='like' "
                     "AND json_extract(data,'$.sender_uid')=? LIMIT 2)", (room_id, sender_uid)).fetchone()[0] == 1:
                 counts['identified_users'] += 1
-        self.db.execute('INSERT OR REPLACE INTO control VALUES(?,?)', (key, json.dumps(counts)))
+        self.db.executemany('INSERT OR REPLACE INTO control VALUES(?,?)',
+                            [(key, json.dumps(counts)), ('like_counts_upto', json.dumps(row_id))])
 
     def like_summary(self, room_id):
         counts = self.control(f'like_counts:{room_id}') or self._scan_likes(room_id)
