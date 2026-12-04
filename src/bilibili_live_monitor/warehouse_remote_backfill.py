@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import html
 import json
+import logging
 import os
 import posixpath
 import re
@@ -19,6 +20,7 @@ from zoneinfo import ZoneInfo
 from . import warehouse_backfill as local_backfill
 from .activity_summary import render_gifters, summarize_gifters
 from .activity_table import row_views
+from .gift_identity_overrides import apply_gift_identity_overrides
 from .live_share import atomic_json
 from .live_share_control import load_config, source_at_cutoff, verify_snapshot
 from .session_runner import read_remote_artifact, verify_remote
@@ -314,13 +316,17 @@ def _session(workspace, warehouse, dictionary, execute, target):
         names = _native_gift_names(source)
         allowed_names = {row['name'] for row in summarize_gifters(source)} | set(names.values()) | {'已识别观众'}
         merged = _private_identity_source(source, resolved)
-        private_gifts = summarize_gifters(merged)
+        try:
+            private_gifts = summarize_gifters(apply_gift_identity_overrides(merged, config, cutoff))
+        except (OSError, KeyError, TypeError, ValueError):
+            logging.getLogger(__name__).warning('私有人工归属未能应用，继续自动公开回填')
+            private_gifts = None
         gifts, activity = _recompute_summaries(snapshot, _public_gift_source(merged, names), cutoff)
         if {row['name'] for row in gifts} - allowed_names:
             return 'skipped_new_public_names'
         for key in ('gift_count', 'gift_count_unknown', 'value_yuan', 'amount_unknown'):
             if len({round(sum(row.get(key, 0) for row in rows), 3)
-                    for rows in (gifts, private_gifts, previous)}) != 1:
+                    for rows in (gifts, previous, private_gifts if private_gifts is not None else gifts)}) != 1:
                 return 'skipped_accounting_mismatch'
         for old, new in zip(snapshot['activity_summary'], activity, strict=True):
             if any(old.get(key) != new.get(key) for key in ACCOUNTING):
@@ -328,7 +334,7 @@ def _session(workspace, warehouse, dictionary, execute, target):
         # Only take identity metrics from the recomputation; preserve existing time/amount rules.
         activity = [{**old, **{key: new[key] for key in ('gift_users', 'gift_users_unknown_events')}}
                     for old, new in zip(snapshot['activity_summary'], activity, strict=True)]
-        if execute:
+        if execute and private_gifts is not None:
             summary = {'session_start': snapshot['session_start'], 'updated_at': snapshot['updated_at'],
                        'gift_summary': private_gifts}
             if not private.is_file() or json.loads(private.read_text()) != summary:

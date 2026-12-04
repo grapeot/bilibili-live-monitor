@@ -1016,3 +1016,4 @@
 
 - 复用归档汇总的房间从同一份共享数据读取周期送礼占比和分母，要求日期窗一致。
 - 数仓回填先写本机场次目录的私有礼物汇总。网关仅渲染匹配冻结时间的汇总。私网昵称展示须配置 `archive.private_gift_identity_rooms` 与 `private_gift_identity_login`，且只允许在由 Tailscale Serve 独占转发的回环监听器上启用；不应由普通反代或 Funnel 转发。
+- 私有场次目录可保存 `gift_identity_overrides.json`，把人工归属绑定到冻结时间和具体订单。重跑时写入私有礼物汇总；公开投影不使用人工归属。
