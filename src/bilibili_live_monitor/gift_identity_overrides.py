@@ -26,8 +26,9 @@ def apply_gift_identity_overrides(source, config, cutoff):
     if not path.is_file():
         return source
     spec = json.loads(path.read_text())
-    if (spec.get('schema_version') != 1 or spec.get('session_start') != config['start_utc']
-            or spec.get('room_id') != str(config['room_id']) or epoch(spec['cutoff']) != cutoff):
+    if (not isinstance(spec, dict) or spec.get('schema_version') != 1
+            or spec.get('session_start') != config['start_utc'] or spec.get('room_id') != str(config['room_id'])
+            or not isinstance(spec.get('cutoff'), str) or epoch(spec['cutoff']) != cutoff):
         raise ValueError('人工归属与冻结场次不符')
     targets = {}
     names = {}

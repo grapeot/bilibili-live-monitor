@@ -79,6 +79,7 @@ def test_private_override_isolated_from_public_backfill(tmp_path, monkeypatch):
     assert backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), True, target) == 'published'
     private = tmp_path / backfill.PRIVATE_GIFT_SUMMARY
     assert json.loads(private.read_text())['gift_summary'][0]['name'] == 'Private Name'
-    override.write_text('{}')
-    assert backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), True, target) == 'published'
-    assert publications[0] == publications[1] == publications[2]
+    for invalid in ({}, [], {**doc, 'cutoff': None}):
+        override.write_text(json.dumps(invalid))
+        assert backfill._session(tmp_path, tmp_path / 'warehouse.db', lambda: ({}, {}, {}), True, target) == 'published'
+    assert len(publications) == 5 and all(item == publications[0] for item in publications)
