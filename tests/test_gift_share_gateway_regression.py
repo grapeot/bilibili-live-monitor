@@ -16,6 +16,18 @@ def test_shared_period_uses_matching_window_and_its_gift_denominator():
     assert periods[0]['gift_share'] == {'label': 'Owner', 'percentage': None}
 
 
+def test_shared_period_does_not_mix_incompatible_gift_totals_or_missing_counts():
+    local = {'days': 7, 'start': '2030-01-01', 'end': '2030-01-07', 'gift_amount_yuan': 90,
+             'gift_amount_unknown': 3, 'gift_share': {'label': 'Owner', 'percentage': 58}}
+    for invalid in ({'gift_value_basis': 'older-basis'}, {'gift_amount_unknown': None}):
+        period = dict(local)
+        shared = {**local, 'gift_amount_yuan': 100, 'gift_amount_unknown': 0,
+                  'gift_value_basis': 'gift-output-v1', **invalid}
+        apply_shared_period_shares([period], [shared], 'Owner')
+        assert period['gift_amount_yuan'] == 90 and period['gift_amount_unknown'] == 3
+        assert period['gift_share'] == {'label': 'Owner', 'percentage': None}
+
+
 def test_private_view_displays_resolved_names_without_an_existing_table_or_individual_opt_in():
     old = [('gift', 'at', {'author': 'a***'}), ('gift', 'at', {'author': 'a***'}),
            ('gift', 'at', {'author': 'b***'}), ('gift', 'at', {'author': '神秘人'})]
