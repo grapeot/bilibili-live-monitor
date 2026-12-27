@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import subprocess
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -59,9 +61,9 @@ def test_repeatable_dry_run_and_exact_invalidation(archive, monkeypatch):
     assert run(execute=True)['counts']['updated'] == 1
     assert source.read_bytes() == original_source
     private_before = {p.name: p.read_bytes() for p in page.glob('annotation*')}
-    saved = {p.name: p.read_bytes() for p in cache.iterdir()}
+    saved = {p.name: p.read_bytes() for p in cache.rglob('*') if p.is_file()}
     assert all(CLUE.encode() not in value for value in saved.values())
-    assert all(p.stat().st_mode & 0o077 == 0 for p in cache.iterdir())
+    assert all(p.stat().st_mode & 0o077 == 0 for p in cache.rglob('*'))
 
     def no_recompute(*args, **kwargs):
         pytest.fail('fresh page decoded its source or recomputed its summaries')
@@ -77,10 +79,10 @@ def test_repeatable_dry_run_and_exact_invalidation(archive, monkeypatch):
         _insert_identity(warehouse, 456, '0' * 32, 'abcdef12', '无关身份')
         with sqlite3.connect(source) as db:
             # 无旧数仓叠加时，同房冻结截点后的数据和其他房间都不失效。
-            _insert_timeline_gift(db, '123', START + 121, author='迟到', event_id='late')
+            _insert_timeline_gift(db, '123', START + 125, author='迟到', event_id='late')
             _insert_timeline_gift(db, '999', START + 22, author='旁房', event_id='other')
         assert run()['counts']['fresh'] == 1
-    assert {p.name: p.read_bytes() for p in cache.iterdir()} == saved
+    assert {p.name: p.read_bytes() for p in cache.rglob('*') if p.is_file()} == saved
 
     _insert_identity(warehouse, 789, CLUE, '1234abcd', '新消解者')
     assert run()['counts']['would_update'] == 1
@@ -89,9 +91,9 @@ def test_repeatable_dry_run_and_exact_invalidation(archive, monkeypatch):
     assert {p.name: p.read_bytes() for p in page.glob('annotation*')} == private_before
 
     with sqlite3.connect(source) as db:
-        db.execute("UPDATE timeline SET data=json_set(data, '$.text', 'edited') WHERE room_id='123' AND at_utc=?",
-                   (iso(START + 20),))
-    assert run(execute=True)['counts']['unchanged'] == 1
+        # 窗口内补入的行让线索包重建；内容与汇总无关时收据仍有效。
+        _insert_raw(db, '123', START + 30, {'cmd': 'SEND_GIFT', 'data': {'tid': 'other', 'giftId': 1}})
+    assert run(execute=True)['counts']['fresh'] == 1
     assert run()['counts']['fresh'] == 1
     html = page / 'public/index.html'
     html.write_bytes(html.read_bytes() + b'\n<!-- edit -->')
@@ -118,7 +120,7 @@ def test_failed_verify_and_corrupt_receipt_never_skip(archive, monkeypatch):
         m.setattr(bf, 'verify_snapshot', lambda _: {'valid': False, 'errors': ['simulated']})
         with pytest.raises(ValueError, match='已自动回滚'):
             run(execute=True)
-    assert not list(cache.glob('*.json'))
+    assert [p.name for p in cache.glob('*.json')] == ['key.json']
     assert (page / 'public/snapshot.json').read_bytes() == before
     assert run(execute=True)['counts']['updated'] == 1
     record, = (p for p in cache.glob('*.json') if p.name != 'key.json')
@@ -131,16 +133,19 @@ def test_failed_verify_and_corrupt_receipt_never_skip(archive, monkeypatch):
     assert record.read_text() == '{'
 
 
-@pytest.mark.parametrize('cache_evidence', [False, True])
-def test_linked_legacy_crc_matches_full_source_and_invalidates(archive, monkeypatch, cache_evidence):
-    source, warehouse, page, cache, run = archive
-    if cache_evidence:
-        (cache / 'evidence-v1').mkdir(mode=0o700)
-        monkeypatch.setattr(bf, '_EVIDENCE_MIN_RAW', 0)
-    config_path = page / 'config.json'
-    config = json.loads(config_path.read_text())
+def _link(page, warehouse):
+    config = json.loads((page / 'config.json').read_text())
     config['warehouse_database'] = str(warehouse)
-    config_path.write_text(json.dumps(config))
+    (page / 'config.json').write_text(json.dumps(config))
+    return config
+
+
+def test_linked_session_matches_full_source_and_ignores_unrelated_changes(archive):
+    from bilibili_live_monitor.live_share_control import source_at_cutoff
+    from bilibili_live_monitor.warehouse import open_readonly_sqlite
+
+    source, warehouse, page, cache, run = archive
+    config = _link(page, warehouse)
     crc = '1234abcd'
     with sqlite3.connect(source) as db:
         info = [[0, 0, 0, 0, START + 21, 0, 0, crc], 'fixture', [0]]
@@ -150,30 +155,15 @@ def test_linked_legacy_crc_matches_full_source_and_invalidates(archive, monkeypa
                        'identity_status': 'unresolved', 'text': 'fixture', 'author': '****',
                    })))
     assert run(execute=True)['counts']['updated'] == 1
-    assert run()['counts']['fresh'] == 1
-    _insert_identity(warehouse, 1234, '1' * 32, crc, '甲')  # 缺失 -> 已知
-    if cache_evidence:
-        slot, = (cache / 'evidence-v1').glob('*.cache')
-        before = slot.read_bytes()
-        with monkeypatch.context() as m:
-            m.setattr(bf, 'json_loads', lambda *_: pytest.fail('命中证据缓存后应跳过原报文解码'))
-            assert run()['counts']['unchanged'] == 1
-        assert slot.read_bytes() == before  # dry-run 保持只读
-    assert run(execute=True)['counts']['unchanged'] == 1
-    _insert_identity(warehouse, 1235, '2' * 32, crc, '乙')  # 唯一 -> 歧义
-    assert run(execute=True)['counts']['unchanged'] == 1
-    with sqlite3.connect(warehouse) as db:
-        db.execute('DELETE FROM dim_users WHERE uid=1235')  # 歧义 -> 唯一
-    assert run(execute=True)['counts']['unchanged'] == 1
-    assert run()['counts']['fresh'] == 1
+    # 弹幕归属不进礼物汇总；同房很久以后的无关事件也不触发重算。
+    _insert_identity(warehouse, 1234, '1' * 32, crc, '甲')
     with sqlite3.connect(source) as db:
-        # linked 模式先叠加再裁剪；故后续同房证据也必须参与失效。
-        _insert_timeline_gift(db, '123', START + 200, author='未来', event_id='later', sender_uid='1234')
-    assert run(execute=True)['counts']['unchanged'] == 1
-    if cache_evidence:
-        assert slot.read_bytes() != before  # 同房后续证据改变完整指纹，重建而非复用旧索引
-    from bilibili_live_monitor.live_share_control import source_at_cutoff
-    from bilibili_live_monitor.warehouse import open_readonly_sqlite
+        _insert_timeline_gift(db, '123', START + 5000, author='未来', event_id='later', sender_uid='1234')
+    assert run()['counts']['fresh'] == 1
+    # 真正相关的身份出现后仍会更新。
+    _insert_identity(warehouse, 789, CLUE, '89abcdef', '新消解者')
+    assert run(execute=True)['counts']['updated'] == 1
+    assert json.loads((page / 'public/snapshot.json').read_text())['gift_summary'][0]['name'] == '新消解者'
 
     _, cutoff, full = source_at_cutoff(config)
     with sqlite3.connect(warehouse) as db:
@@ -410,17 +400,8 @@ def test_interactive_gift_invalidates_old_receipt_without_bumping_policy(archive
     assert res['counts']['skipped_accounting_mismatch'] == 1
 
 
-@pytest.mark.parametrize('packed', [False, True])
-def test_snapshot_with_double_counted_guard_is_skipped_without_aborting(archive, monkeypatch, packed):
+def test_snapshot_with_double_counted_guard_is_skipped_without_aborting(archive):
     source, _warehouse, page, _cache, run = archive
-    if packed:
-        original = bf._SummaryInput.fingerprint_and_source
-
-        def through_evidence(self, *, decode=True):
-            digest, data = original(self, decode=decode)
-            return digest, data and bf._unpack_evidence(bf._pack_evidence(data, iso(START), START + 120))[0]
-
-        monkeypatch.setattr(bf._SummaryInput, 'fingerprint_and_source', through_evidence)
     with sqlite3.connect(source) as db:
         _insert_raw(db, '123', START + 30, _interactive_packet('88005', name='舰长甲', price=198000))
         _insert_raw(db, '123', START + 31, {'cmd': 'USER_TOAST_MSG_V2', 'data': {
@@ -457,3 +438,232 @@ def test_guard_display_dedup_matches_between_source_readers(archive):
                 if kind == 'gift' and item['gift']['event_type'] == 'REVENUE_DISPLAY_EFFECT']
 
     assert effects(fast) == effects(slow) == ['interactive_pay:88007']
+
+
+def _named_gift(db, at, *, uid, tid, combo=None):
+    _insert_raw(db, '123', at, _pb_gift_packet(
+        uid=uid, uname='乙***', combo_seg=combo, price=1000, total_coin=1000, tid=tid, timestamp=int(at)))
+
+
+@pytest.mark.parametrize('event', ['late_row', 'combo', 'tid', 'toast'])
+def test_late_events_reach_the_same_result_as_a_full_read(archive, event):
+    """收播后很久才到、但与本场礼物同号的事件必须计入；结果与不用增量层的完整读取相同。"""
+    source, warehouse, page, cache, run = archive
+    _link(page, warehouse)
+    _insert_identity(warehouse, 9001, '9' * 32, '1234abcd', '迟到甲')
+    combo = 'batch:gift:combo_id:0:1:31039:1795000000.1'
+    with sqlite3.connect(source) as db:
+        if event == 'combo':
+            _insert_raw(db, '123', START + 40, {'cmd': 'SEND_GIFT', 'data': {
+                'tid': 'two', 'batch_combo_id': combo, 'giftId': 31039, 'num': 1, 'price': 1000, 'total_coin': 1000,
+                'coin_type': 'gold', 'uname': '乙***', 'timestamp': int(START + 40)}})
+        if event in ('combo', 'tid'):
+            _insert_timeline_gift(db, '123', START + 40, author='乙***', event_id='two', event_type='SEND_GIFT',
+                                  price=1000, total_coin=1000)
+        if event == 'toast':
+            _insert_raw(db, '123', START + 40, _interactive_packet('88010', uid=9001, price=1000))
+    # 构造的礼物与旧页件数不符，写页会按守恒检查回滚；这里只需要先留下线索包和索引。
+    with suppress(ValueError):
+        run(execute=True)
+    assert list((cache / 'packs-v1').glob('*.pack'))
+
+    late = START + 120 + 5000
+    with sqlite3.connect(source) as db:
+        if event == 'late_row':
+            _insert_timeline_gift(db, '123', START + 60, author='乙***', event_id='three', sender_uid='9001',
+                                  price=1000, total_coin=1000)
+        elif event == 'combo':
+            _insert_raw(db, '123', late, {'cmd': 'COMBO_SEND', 'data': {'batch_combo_id': combo, 'uid': 9001}})
+        elif event == 'tid':
+            _named_gift(db, late, uid=9001, tid='two')
+        else:
+            _insert_raw(db, '123', late, {'cmd': 'USER_TOAST_MSG_V2', 'data': {'pay_info': {'payflow_id': '88010'}}})
+
+    def summary(**kwargs):
+        seen = {}
+        original = bf._recompute_summaries
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(bf, '_recompute_summaries', lambda *a: seen.setdefault('out', original(*a)))
+            with suppress(ValueError):
+                bf.backfill_local_pages(warehouse, [page.parent], **kwargs)
+        return seen['out']
+
+    incremental, full = summary(freshness_dir=cache), summary()
+    assert incremental == full
+    names = [row['name'] for row in incremental[0]]
+    assert ('迟到甲' in names) is (event != 'toast')
+
+
+def test_source_rows_are_scanned_once_for_links(archive, monkeypatch):
+    source, _warehouse, _page, _cache, run = archive
+    scanned = []
+    original = bf.update_links
+    monkeypatch.setattr(bf, 'update_links', lambda *a: scanned.append(original(*a)))
+    run(execute=True)
+    run(execute=True)
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 9000, {'cmd': 'COMBO_SEND', 'data': {'batch_combo_id': 'x'}})
+    run(execute=True)
+    assert scanned[0] > 0 and scanned[1:] == [0, 1]
+
+
+def test_manual_override_change_invalidates_receipt(archive):
+    _source, _warehouse, page, _cache, run = archive
+    run(execute=True)
+    assert run()['counts']['fresh'] == 1
+    (page / 'gift_identity_overrides.json').write_text('{}')
+    assert run()['progress']['recomputed'] == 1
+
+
+def test_missing_or_corrupt_pack_is_rebuilt(archive):
+    _source, warehouse, _page, cache, run = archive
+    run(execute=True)
+    pack, = (cache / 'packs-v1').glob('*.pack')
+    good = pack.read_bytes()
+    for content in (b'', good[:-1], good[:80] + bytes([good[80] ^ 1]) + good[81:]):
+        pack.write_bytes(content)
+        assert run(execute=True)['counts']['fresh'] == 1
+        assert pack.read_bytes() == good
+
+
+def _captured_summary(warehouse, root, **kwargs):
+    seen = []
+    original = bf._recompute_summaries
+    with pytest.MonkeyPatch.context() as m, suppress(ValueError):
+        m.setattr(bf, '_recompute_summaries', lambda *a: seen.append(original(*a)) or seen[-1])
+        bf.backfill_local_pages(warehouse, [root], **kwargs)
+    return seen[-1]
+
+
+@pytest.mark.parametrize('case', ['plain_unresolved_chat', 'nameless_account', 'missing_status', 'untracked_gift'])
+def test_unusual_inputs_reach_the_same_result_as_a_full_read(archive, case):
+    source, warehouse, page, cache, run = archive
+    _link(page, warehouse)
+    with sqlite3.connect(source) as db:
+        if case == 'plain_unresolved_chat':
+            # 弹幕先经 CRC32 归属，再给同一账号的礼物提供场内昵称。
+            _insert_identity(warehouse, 789, CLUE, '1234abcd', None)
+            info = [[0, 0, 0, 0, START + 21, 0, 0, '1234abcd'], 'hi', [0]]
+            _insert_raw(db, '123', START + 21, {'cmd': 'DANMU_MSG', 'info': info})
+            db.execute('INSERT INTO timeline(room_id,kind,source_key,at_utc,data) VALUES (?,?,?,?,?)',
+                       ('123', 'danmaku', 'm1', iso(START + 21), json.dumps(
+                           {'identity_status': 'unresolved', 'text': 'hi', 'author': '场内昵称'})))
+        elif case == 'nameless_account':
+            # 只有窗口之后的弹幕露出过昵称，且尚未进入全局字典。
+            _insert_identity(warehouse, 789, CLUE, '1234abcd', None)
+            db.execute('INSERT INTO timeline(room_id,kind,source_key,at_utc,data) VALUES (?,?,?,?,?)',
+                       ('123', 'danmaku', 'm1', iso(START + 9000), json.dumps(
+                           {'identity_status': 'uid', 'sender_uid': '789', 'text': 'hi', 'author': '场内昵称'})))
+        elif case == 'missing_status':
+            _insert_identity(warehouse, 789, CLUE, '1234abcd', '全局昵称')
+            db.execute("UPDATE timeline SET data=json_remove(data, '$.identity_status')")
+            db.execute('INSERT INTO timeline(room_id,kind,source_key,at_utc,data) VALUES (?,?,?,?,?)',
+                       ('123', 'danmaku', 'm1', iso(START + 21), json.dumps(
+                           {'identity_status': 'unresolved', 'text': 'hi', 'author': '***'})))
+        else:
+            _insert_identity(warehouse, 789, '7' * 32, '1234abcd', '全局昵称')
+            _insert_timeline_gift(db, '123', START + 40, author='乙***', event_type='SEND_GIFT', price=1000,
+                                  total_coin=1000)
+            _insert_raw(db, '123', START + 9000, {'cmd': 'SEND_GIFT', 'data': {
+                'uid': 789, 'giftId': 31039, 'num': 1, 'price': 1000, 'total_coin': 1000, 'coin_type': 'gold',
+                'timestamp': int(START + 40)}})
+    incremental = _captured_summary(warehouse, page.parent, freshness_dir=cache)
+    assert incremental == _captured_summary(warehouse, page.parent)
+    expected = '全局昵称' if case in ('missing_status', 'untracked_gift') else '场内昵称'
+    assert expected in [row['name'] for row in incremental[0]]
+
+
+def test_corrupt_index_rebuilds_and_unreadable_source_only_affects_itself(archive, tmp_path):
+    from bilibili_live_monitor.warehouse import open_readonly_sqlite
+    from bilibili_live_monitor.warehouse_incremental import has_late_link, update_links
+
+    source, _warehouse, _page, cache, run = archive
+    run(execute=True)
+    index = cache / 'links-v1.sqlite3'
+    index.write_bytes(b'broken' * 1000)
+    assert run(execute=True)['counts']['fresh'] == 1
+    broken = tmp_path / 'broken.sqlite3'
+    broken.write_bytes(b'broken' * 1000)
+    update_links(index, [source, broken], open_readonly_sqlite)
+    with sqlite3.connect(index) as db:
+        assert has_late_link(db, broken.resolve(), '123', START) is True
+        assert has_late_link(db, source.resolve(), '123', START + 120) is False
+
+
+def test_unapplied_override_never_leaves_a_receipt(archive):
+    _source, _warehouse, page, _cache, run = archive
+    (page / 'gift_identity_overrides.json').write_text('{}')
+    run(execute=True)
+    assert run()['progress']['recomputed'] == 1
+
+
+@pytest.fixture
+def published(tmp_path):
+    source, warehouse, root, cache = (tmp_path / name for name in ('source.db', 'wh.db', 'sessions', 'cache'))
+    cache.mkdir(mode=0o700)
+    _create_source_db(source)
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 20, _pb_gift_packet(
+            uid=0, uname='甲***', combo_seg=CLUE, price=1000, total_coin=1000, tid='one', timestamp=int(START + 20)))
+        _insert_timeline_gift(db, '123', START + 20, author='甲***', event_id='one', price=1000, total_coin=1000)
+    page = _create_completed_session(root, 'published', source, '123', START, START + 120, local_only=False)
+    sync_warehouse(warehouse, sources=[('test', source)], session_roots=[root])
+    _insert_identity(warehouse, 789, CLUE, '1234abcd', '全局昵称')
+    return source, warehouse, page, cache
+
+
+def test_published_session_uses_packs_and_receipts(published, monkeypatch):
+    from bilibili_live_monitor import warehouse_remote_backfill as remote
+
+    source, warehouse, page, cache = published
+    uploads = []
+    monkeypatch.setattr(remote, 'read_remote_artifact', lambda _c, name: (page / 'public' / name).read_bytes())
+    monkeypatch.setattr(remote, '_publish', lambda _c, tx: uploads.append(tx['files']))
+    monkeypatch.setattr(remote, 'verify_remote', lambda _c: None)
+
+    def run(**kwargs):
+        return bf.backfill_local_pages(warehouse, [page.parent], freshness_dir=cache, summary_only=True, **kwargs)
+
+    assert run()['counts']['would_publish'] == 1 and not uploads
+    assert run(execute=True)['counts']['published'] == 1
+    assert '全局昵称' in uploads[0]['snapshot.json']
+    assert run(execute=True)['counts']['fresh'] == 1 and len(uploads) == 1
+    with sqlite3.connect(warehouse) as db:
+        db.execute("UPDATE dim_users SET latest_uname='改名后' WHERE uid=789")
+
+    def publish_while_override_is_saved(_config, tx):
+        uploads.append(tx['files'])
+        (page / 'gift_identity_overrides.json').write_text(json.dumps({
+            'schema_version': 1, 'room_id': '123', 'session_start': iso(START), 'cutoff': iso(START + 120),
+            'assignments': [{'uid': '789', 'name': '人工昵称', 'transactions': [['one', 0]]}]}))
+
+    with monkeypatch.context() as m:
+        m.setattr(remote, '_publish', publish_while_override_is_saved)
+        assert run(execute=True)['counts']['published'] == 1
+    assert '改名后' in uploads[1]['snapshot.json']
+    # 发布途中保存的人工归属不能被本轮收据盖住。
+    assert run(execute=True)['counts']['published'] == 1
+    assert '人工昵称' in uploads[2]['snapshot.json']
+
+    def refuse(_config, _tx):
+        raise subprocess.CalledProcessError(255, ['ssh', 'secret-script'], stderr=b'connection refused')
+
+    (page / 'gift_identity_overrides.json').unlink()
+    monkeypatch.setattr(remote, '_publish', refuse)
+    failure, = run(execute=True)['failures']
+    assert failure == {'session': 'published', 'status': 'remote_failed',
+                       'error': 'CalledProcessError: exit 255 | connection refused'}
+
+
+@pytest.mark.parametrize('delay', [1, 9000])
+def test_published_session_sees_guard_payment_after_cutoff(published, delay):
+    source, warehouse, page, cache = published
+    with sqlite3.connect(source) as db:
+        _insert_raw(db, '123', START + 119, _interactive_packet('88020', price=198000))
+        _insert_raw(db, '123', START + 120 + delay, {'cmd': 'USER_TOAST_MSG_V2', 'data': {
+            'pay_info': {'payflow_id': '88020'}}})
+    from bilibili_live_monitor.warehouse_remote_backfill import backfill_remote_pages
+
+    assert backfill_remote_pages(warehouse, [page.parent])['counts'] == {'would_publish': 1}
+    result = bf.backfill_local_pages(warehouse, [page.parent], freshness_dir=cache)
+    assert result['counts']['would_publish'] == 1

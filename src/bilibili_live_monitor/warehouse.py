@@ -3005,11 +3005,11 @@ def configure_parser(commands) -> argparse.ArgumentParser:
     mode = backfill.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='仅只读预演差量变更，不写任何文件（默认）')
     mode.add_argument('--execute', action='store_true', help='获取场次锁并原子写回有变化的本地看板产物')
-    backfill.add_argument('--freshness-dir', type=Path, help='私有收据目录（0700）；预演只读，执行前须创建')
+    backfill.add_argument('--freshness-dir', type=Path, help='私有收据、线索包与关联索引目录（0700），启用增量回填；预演只读，执行前须创建')
     backfill.add_argument('--checkpoint', type=Path, help='持久化轮转断点，须配合 --execute 与 --budget-seconds')
     backfill.add_argument('--budget-seconds', type=float, help='页面回填软预算；达到后不开始下一场')
     backfill.add_argument('--workers', type=int, default=1, help='并行处理场次的进程数（默认 1 为串行）')
-    backfill.add_argument('--summary-only', action='store_true', help='仅输出统计，不输出场次、路径或错误内容')
+    backfill.add_argument('--summary-only', action='store_true', help='仅输出统计与失败场次及错误，不输出变更明细')
 
     remote = sub.add_parser('backfill-remote-pages', help='校验并回填已发布场次的送礼身份')
     remote.add_argument('--warehouse', type=Path, required=True)
@@ -3056,6 +3056,7 @@ def main(args) -> int:
     except Exception as error:
         if getattr(args, 'summary_only', False):
             print(json.dumps({'error': type(error).__name__}))
+            print(f'{type(error).__name__}: {error}', file=sys.stderr)
             return 1
         if not isinstance(error, (ValueError, TypeError, KeyError, OSError, sqlite3.Error)):
             raise

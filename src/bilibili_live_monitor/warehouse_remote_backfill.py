@@ -11,7 +11,7 @@ import shlex
 import subprocess
 import tempfile
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -22,8 +22,9 @@ from .activity_summary import render_gifters
 from .activity_table import render_rows, row_views
 from .gift_identity_overrides import OVERRIDE_FILE, apply_gift_identity_overrides
 from .live_share import atomic_json
-from .live_share_control import load_config, source_at_cutoff, verify_snapshot
+from .live_share_control import load_config, source_at_cutoff, state_at_cutoff, verify_snapshot
 from .session_runner import read_remote_artifact, verify_remote
+from .session_source import scope_source
 from .warehouse import session_sealed_for_warehouse
 from .warehouse_backfill import (
     _atomic_write_bytes,
@@ -31,9 +32,11 @@ from .warehouse_backfill import (
     _load_blind_box_assignments,
     _recompute_summaries,
     assert_distinct_warehouse_path,
+    open_readonly_sqlite,
     overlay_session_danmaku_identities,
     overlay_session_gift_identities,
 )
+from .warehouse_freshness import ACCOUNTING_MISMATCH, encoded, trace
 from .warehouse_protocol import clean_uname, is_masked_name, pos_int
 
 FILES = ('index.html', 'snapshot.json')
@@ -308,7 +311,18 @@ def _override_fingerprint(workspace):
     return None if not path.is_file() else _hash(path.read_bytes())
 
 
-def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
+def _frozen_inputs(config, workspace, run, execute):
+    """与本地回填共用线索包；晚到的大航海付款也会去掉窗口内的展示特效，故同样按完整读取的范围检查。"""
+    _, cutoff = state_at_cutoff(config)
+    with closing(open_readonly_sqlite(Path(config['database']))) as db:
+        db.execute('BEGIN')
+        assignments = local_backfill._blind_box_assignments(run.wh, db, config, cutoff, run.blind_rows)
+        if assignments is None:
+            return cutoff, None, None
+        return cutoff, assignments, local_backfill._load_pack(db, config, cutoff, True, workspace, run, execute=execute)
+
+
+def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None, *, run=None, freshness=None):
     fallbacks = [] if fallbacks is None else fallbacks
     cfg_path = workspace / 'config.json'
     wf_path = workspace / 'workflow.json'
@@ -362,13 +376,40 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
             _apply(config, workflow, pending, transaction)
             return 'published'
         assert_distinct_warehouse_path(warehouse, [Path(config['database'])])
-        _, cutoff, source = source_at_cutoff({**config, '_raw_identity_source': True})
-        assignments = _load_blind_box_assignments(warehouse, config, cutoff)
+        pack = scoped_evidence = None
+        if run is not None:
+            cutoff, assignments, pack = _frozen_inputs(config, workspace, run, execute)
+        if pack is None and (run is None or assignments is not None):
+            _, cutoff, source = source_at_cutoff({**config, '_raw_identity_source': True})
+            assignments = _load_blind_box_assignments(warehouse, config, cutoff)
         if assignments is None:
             return 'skipped_warehouse_window_mismatch'
+        maps = dictionary()
+        basis = None
+        # attention 场次的远端可能与本地不同，每轮都要核对远端现网，不能只凭收据跳过。
+        if pack is not None and freshness is not None and stage == 'completed':
+            basis = {'remote': list(target), 'source': pack.digest, 'cutoff': cutoff,
+                     'blind': _hash(encoded(sorted(assignments.items()))),
+                     'files': local_backfill._artifact_basis(workspace)}
+            outcome = freshness.outcome(workspace, basis, maps)
+            if outcome is not None:
+                return outcome
+            maps, accesses = trace(maps)
+
+        def remember(outcome='fresh', written=None):
+            if basis is None or not execute or override_fallback:
+                return
+            after = local_backfill._artifact_basis(workspace)
+            # 除本轮写出的文件外，期间有任何改动都不留收据。
+            if after == {**basis['files'], **(written or {})}:
+                freshness.remember(workspace, {**basis, 'files': after}, dictionary(), accesses, outcome=outcome)
+
+        if pack is not None:
+            source, _, scoped_evidence = local_backfill._pack_source(pack.load())
+            source = scope_source(source, config['start_utc'], cutoff)
         snapshot = json.loads((public / 'snapshot.json').read_text())
-        names, md5, faces, crc_index = dictionary()
-        resolved, _ = overlay_session_gift_identities(source, names, md5, faces, assignments)
+        names, md5, faces, crc_index = maps
+        resolved, _ = overlay_session_gift_identities(source, names, md5, faces, assignments, evidence=scoped_evidence)
         # 与本地分支同一条解析管线：gift 之后叠加匿名弹幕实名（结果不影响礼物汇总，保持口径一致）。
         resolved, _ = overlay_session_danmaku_identities(resolved, names, crc_index)
         # 公开页与私网页渲染同一份合并结果：昵称取自数仓，不再按场次筛名字。
@@ -387,8 +428,11 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
             local_bytes['index.html'].decode(), snapshot, merged, cutoff,
         )
         if local_status in ('skipped_accounting_mismatch', 'skipped_incompatible_html'):
+            if local_status == ACCOUNTING_MISMATCH:
+                remember(ACCOUNTING_MISMATCH)
             return local_status
         if local_status == 'unchanged' and not (stage == 'attention' and execute):
+            remember()
             return 'unchanged'
         if not execute:
             return 'would_publish'
@@ -439,6 +483,8 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None):
                     raise ValueError('候选页面未通过本地校验')
         _write_pending(pending, transaction)
         _apply(config, workflow, pending, transaction)
+        remember(written={'workflow.json': _hash(wf_path.read_bytes()),
+                          **{f'public/{name}': _hash(text.encode()) for name, text in local_files.items()}})
         return 'published'
 
 

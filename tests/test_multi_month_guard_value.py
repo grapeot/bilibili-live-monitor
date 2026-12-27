@@ -9,7 +9,8 @@ from bilibili_live_monitor.archive_metrics import aggregate_metrics
 from bilibili_live_monitor.room_archive import archive_data
 from bilibili_live_monitor.session_source import read_source, scope_source
 from bilibili_live_monitor.time_utils import epoch
-from bilibili_live_monitor.warehouse_backfill import _pack_evidence, _unpack_evidence
+from bilibili_live_monitor.warehouse_backfill import _pack_source
+from bilibili_live_monitor.warehouse_incremental import build_pack, seal_pack
 
 START = '2030-01-01T00:00:00+00:00'
 AT = '2030-01-01T00:00:01+00:00'
@@ -59,8 +60,7 @@ def test_guard_order_total_reaches_both_summaries(tmp_path, case, expected):
     assert aggregate_metrics(source, epoch(START), cutoff)['amount'] == expected
     assert source['items'][0][2]['gift']['guard_price_gold'] == 198000
 
-    packed = json.loads(json.dumps(_pack_evidence(source, START, cutoff)))
-    cached, *_ = _unpack_evidence(packed)
+    cached, *_ = _pack_source(seal_pack(build_pack(source, START, cutoff, True)).load())
     assert summarize_gifters(scope_source(cached, START, cutoff)) == [row]
 
     root = tmp_path / 'sessions'

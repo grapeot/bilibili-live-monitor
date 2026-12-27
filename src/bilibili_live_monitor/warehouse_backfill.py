@@ -6,7 +6,9 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sqlite3
+import tempfile
 import time
 from bisect import bisect_right
 from collections import Counter
@@ -28,7 +30,7 @@ except ImportError:  # pragma: no cover - 环境未装 orjson 时退回标准库
     json_loads = json.loads
 
 from .activity_summary import gift_observations, summarize_gifters
-from .gift_identity_overrides import apply_gift_identity_overrides
+from .gift_identity_overrides import OVERRIDE_FILE, apply_gift_identity_overrides
 from .gift_value import gift_text, value_fields
 from .interactive_gifts import COMMAND as INTERACTIVE_GIFT_COMMAND
 from .interactive_gifts import guard_display_times, interactive_gift_rows
@@ -46,8 +48,16 @@ from .warehouse import (
     session_sealed_for_warehouse,
     utc_now_iso,
 )
-from .warehouse_evidence import EvidenceCache
 from .warehouse_freshness import ACCOUNTING_MISMATCH, Freshness, digest, encoded, trace, write_private_json
+from .warehouse_incremental import (
+    MARGIN,
+    PackStore,
+    build_pack,
+    evidence,
+    has_late_link,
+    seal_pack,
+    update_links,
+)
 from .warehouse_protocol import (
     clean_uname,
     extract_raw_gift_clues,
@@ -112,21 +122,41 @@ def _load_blind_box_assignments(
             return _blind_box_assignments(wh, db, config, cutoff)
 
 
-def _blind_box_assignments(wh, db, config, cutoff):
-    scope = (_compute_session_key(config), str(Path(config['database']).resolve()))
-    # 没有推断候选时不展开需要全局头像聚合的视图。
-    if not wh.execute('''
-        SELECT 1 FROM fact_events JOIN dim_sessions USING(session_key)
-        WHERE session_key=? AND source_db_path=?
-          AND inference_method IN ('blind_box_rank_window', 'blind_box_rank_medal')
-          AND inferred_uid IS NOT NULL LIMIT 1
-    ''', scope).fetchone():
+def _blind_box_rows(wh):
+    """一次取回全部场次的盲盒归属行；逐场展开需要全局头像聚合的视图会重复同一份工作。"""
+    methods = "('blind_box_rank_window', 'blind_box_rank_medal')"
+    # 没有推断候选时不展开视图。
+    if not wh.execute(f'SELECT 1 FROM fact_events WHERE inference_method IN {methods}'
+                      ' AND inferred_uid IS NOT NULL LIMIT 1').fetchone():
         return {}
-    rows = wh.execute('''
-        SELECT source_ref, resolved_uid, start_ts, cutoff_ts FROM v_resolved_events JOIN dim_sessions USING(session_key)
-        WHERE session_key=? AND source_db_path=?
-          AND resolution_basis IN ('blind_box_rank_window', 'blind_box_rank_medal')
-    ''', scope).fetchall()
+    rows = {}
+    for key, db_path, *row in wh.execute(f'''
+        SELECT session_key, source_db_path, source_ref, resolved_uid, start_ts, cutoff_ts
+        FROM v_resolved_events JOIN dim_sessions USING(session_key)
+        WHERE inference_method IN {methods} AND resolution_basis IN {methods}
+    '''):
+        rows.setdefault((key, db_path), []).append(tuple(row))
+    return rows
+
+
+def _blind_box_assignments(wh, db, config, cutoff, prefetched=None):
+    scope = (_compute_session_key(config), str(Path(config['database']).resolve()))
+    if prefetched is not None:
+        rows = prefetched.get(scope)
+    else:
+        # 没有推断候选时不展开需要全局头像聚合的视图。
+        if not wh.execute('''
+            SELECT 1 FROM fact_events JOIN dim_sessions USING(session_key)
+            WHERE session_key=? AND source_db_path=?
+              AND inference_method IN ('blind_box_rank_window', 'blind_box_rank_medal')
+              AND inferred_uid IS NOT NULL LIMIT 1
+        ''', scope).fetchone():
+            return {}
+        rows = wh.execute('''
+            SELECT source_ref, resolved_uid, start_ts, cutoff_ts FROM v_resolved_events JOIN dim_sessions USING(session_key)
+            WHERE session_key=? AND source_db_path=?
+              AND resolution_basis IN ('blind_box_rank_window', 'blind_box_rank_medal')
+        ''', scope).fetchall()
     if not rows:
         return {}
     refs = {}
@@ -405,11 +435,9 @@ def overlay_session_danmaku_identities(
     source: dict[str, Any],
     users_by_uid: dict[int, str | None],
     uids_by_crc32: dict[str, list[int]],
-    *,
-    evidence=None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
     """在内存副本上用全局 CRC32 字典消解匿名弹幕事件，绝不改动源数据。"""
-    clues_by_source_key, clues_by_ts_text = _danmaku_evidence(source) if evidence is None else evidence
+    clues_by_source_key, clues_by_ts_text = _danmaku_evidence(source)
 
     counters = {'resolved_uid_danmaku': 0, 'ambiguous_danmaku': 0, 'untouched_danmaku': 0}
     new_items = []
@@ -556,17 +584,21 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
 _GIFT_RAW_COMMANDS = ('COMBO_SEND', 'ONLINE_RANK_V3', 'SEND_GIFT', 'SEND_GIFT_V2',
                       'GUARD_BUY', 'SUPER_CHAT_MESSAGE', 'USER_TOAST_MSG_V2',
                       INTERACTIVE_GIFT_COMMAND)
-_EVIDENCE_MIN_RAW = 20_000
 
 
 class _SummaryInput:
-    """同一 SQLite 读快照供轻量指纹和冷路径取数使用，不读取 ASR/音频。"""
+    """同一 SQLite 读快照供轻量指纹和冷路径取数使用，不读取 ASR/音频。
 
-    def __init__(self, db, config, cutoff, linked):
+    window=True 只读到收播后 MARGIN 秒（未关联数仓的场次仍止于截点），且不取弹幕原包。
+    """
+
+    def __init__(self, db, config, cutoff, linked, *, window=False):
         self.db = db
         self.params = (str(config['room_id']), config['start_utc'])
         self.cutoff = cutoff
         self.linked = linked
+        self.window = window
+        self.limit = cutoff + MARGIN if window and linked else cutoff
         self.tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         probe = self._rows('timeline', 'at_utc', 'kind', " AND kind='gift'", bounded=True, payload="''", ordered=False)
         with closing(probe):
@@ -582,24 +614,38 @@ class _SummaryInput:
     def _rows(self, table, at, field, extra='', *, bounded, payload='data', ordered=True):
         if table not in self.tables:
             return
-        sql = (f'SELECT id,{at},{field},CAST(({payload}) AS BLOB) FROM {table}'
-               f' WHERE room_id=? AND {at}>=? AND {at}<?{extra}')
-        params = (*self.params, '9999')
-        if bounded:
-            # SQLite 日期只做保守预筛；epoch 最终判断（含截止点及带时区偏移的旧数据）。
-            sql += f' AND (julianday({at}) IS NULL OR julianday({at}) <= julianday(?))'
-            params += (iso(self.cutoff + 1),)
+        where, params = self._where(at, bounded)
+        sql = f'SELECT id,{at},{field},CAST(({payload}) AS BLOB) FROM {table} WHERE {where}{extra}'
         if ordered:
             # 配合采集库 (room_id, time, id) 索引；冷路径再恢复业务要求的插入顺序。
             sql += f' ORDER BY {at},id'
         for row in self.db.execute(sql, params):
-            if not bounded or epoch(row[1]) <= self.cutoff:
+            if not bounded or epoch(row[1]) <= self.limit:
                 yield row
+
+    def _where(self, at, bounded):
+        where = f'room_id=? AND {at}>=? AND {at}<?'
+        if not bounded:
+            return where, (*self.params, '9999')
+        # 文本上界让索引提前停下；多留一天，带时区偏移的旧数据仍由后面的日期比较判断。
+        upper = iso(self.limit + 86400) if self.window else '9999'
+        # SQLite 日期只做保守预筛；epoch 最终判断（含截止点及带时区偏移的旧数据）。
+        return (where + f' AND (julianday({at}) IS NULL OR julianday({at}) <= julianday(?))',
+                (*self.params, upper, iso(self.limit + 1)))
+
+    def signature(self):
+        """窗口内行数与最大 id；礼物与弹幕行只追加，两者不变即输入不变。只走覆盖索引。"""
+        result = []
+        for table, at in (('raw_events', 'received_utc'), ('timeline', 'at_utc')):
+            where, params = self._where(at, True)
+            result.append(list(self.db.execute(f'SELECT COUNT(*), MAX(id) FROM {table} WHERE {where}', params).fetchone())
+                          if table in self.tables else None)
+        return result
 
     def _group_specs(self):
         raw_filter = " AND (command IS NULL OR command='' OR command IN (" + ','.join(
             "'" + cmd + "'" for cmd in _GIFT_RAW_COMMANDS) + ')'
-        if self.linked:
+        if self.linked and not self.window:
             raw_filter += " OR substr(command,1,9)='DANMU_MSG'"
         # 非礼物只给礼物提供 UID/昵称回退；仅待消解弹幕需要原文做 CRC32 匹配。
         # 用 -> 保留 JSON 布尔/数字/字符串类型（json_extract 会将布尔变成数字）。
@@ -608,14 +654,16 @@ class _SummaryInput:
                     " OR data -> '$.gift.sender_uid' NOT IN ('null','false','0','\"\"')")
         if self.linked:
             unresolved = "data ->> '$.identity_status'='unresolved'"
-            use_full += f" OR (kind='danmaku' AND {unresolved})"
+            if not self.window:
+                use_full += f" OR (kind='danmaku' AND {unresolved})"
             relevant += f' OR {unresolved}'
         payload = f'''CASE WHEN {use_full} THEN data ELSE json_object(
             'identity_status', data -> '$.identity_status', 'sender_hidden', data -> '$.sender_hidden',
             'sender_uid', data -> '$.sender_uid', 'author', data -> '$.author',
             'gift', json_object('sender_uid', data -> '$.gift.sender_uid')) END'''
-        yield 'raw', 'raw_events', 'received_utc', 'command', raw_filter + ')', not self.linked, 'data'
-        yield 'items', 'timeline', 'at_utc', 'kind', " AND (kind='gift'" + relevant + ')', not self.linked, payload
+        bounded = self.window or not self.linked
+        yield 'raw', 'raw_events', 'received_utc', 'command', raw_filter + ')', bounded, 'data'
+        yield 'items', 'timeline', 'at_utc', 'kind', " AND (kind='gift'" + relevant + ')', bounded, payload
 
     def fingerprint_and_source(self, *, decode=True):
         """按组单遍扫描：始终产出字节流指纹；decode=True 时同遍解码出 source。
@@ -669,35 +717,48 @@ def _file_digest(path):
 
 
 def _artifact_basis(session_dir):
-    return {name: _file_digest(session_dir / name) for name in _BASIS_FILES}
+    return {name: _file_digest(session_dir / name) for name in (*_BASIS_FILES, OVERRIDE_FILE)}
 
 
-def _pack_evidence(source, start, cutoff):
-    def gift(raw):
-        clues = extract_raw_gift_clues(raw)
-        return [list(clues['by_tid_batch'].items()), [g for g in clues['all_gifts'] if not g.get('tid')]]
+def _load_pack(db, config, cutoff, linked, workspace, run, *, execute):
+    """返回本场线索包；需要窗口外事件才能算准的场次返回 None，由调用方完整读取。
 
-    dan_by_key, dan_by_text = _danmaku_evidence(source)
-    scoped = scope_source(source, start, cutoff)
-    return [source['items'], gift(source['raw']), [dan_by_key, list(dan_by_text.items())],
-            gift(scoped['raw']), [row for row in scoped['raw'] if row[1] == 'USER_TOAST_MSG_V2'],
-            source.get('guard_display_times', [])]
+    linked 表示完整读取会看到截点之后的事件：已关联数仓的本地场次和所有已发布场次。
+    """
+    database = Path(config['database']).resolve()
+    if linked and (run.links is None or has_late_link(run.links, database, config['room_id'], cutoff)):
+        return None
+    inputs = _SummaryInput(db, config, cutoff, linked, window=True)
+    key = [str(database), str(config['room_id']), config['start_utc'], cutoff, linked, inputs.signature()]
+    pack = run.packs.read(workspace, key) if run.packs else None
+    if pack is None:
+        _, source = inputs.fingerprint_and_source()
+        pack = seal_pack(build_pack(source, config['start_utc'], cutoff, linked))
+        if execute and run.packs:
+            run.packs.write(workspace, key, pack)
+    return None if pack.full_read else pack
 
 
-def _unpack_evidence(packed):
-    def gift(rows):
-        keys, fallback = rows
-        return {'by_tid_batch': {tuple(k): v for k, v in keys}, 'all_gifts': fallback}
+def _pack_source(content):
+    return ({'items': content['items'], 'raw': content['toasts'], 'segments': [],
+             'guard_display_times': content['guard_display_times']},
+            evidence(content['full']) if content['full'] else None, evidence(content['scoped']))
 
-    items, full_gift, dan, scoped_gift, guard_toasts, display_times = packed
-    by_key, by_text = dan
-    return ({'items': items, 'raw': guard_toasts, 'segments': [], 'guard_display_times': display_times}, gift(full_gift),
-            (by_key, {tuple(k): v for k, v in by_text}), gift(scoped_gift))
+
+def _uses_session_name(resolved, dictionaries):
+    """归属到的账号在全局字典里没有昵称，只能用场内昵称；窗口外的弹幕也可能提供它。"""
+    uids = {pos_int(item.get('sender_uid')) for kind, _, item in resolved['items']
+            if kind == 'gift' and item.get('identity_status') == 'uid'}
+    return any(not names.get(uid) for uid in uids for names in dictionaries)
 
 
 class _ReadRun:
-    def __init__(self, stack, warehouse_path):
+    def __init__(self, stack, warehouse_path, *, links_path=None, blind_rows=None, packs=None):
         self.stack = stack
+        self.links_path = links_path
+        self.links = stack.enter_context(closing(open_readonly_sqlite(links_path))) if links_path else None
+        self.blind_rows = blind_rows
+        self.packs = packs
         self.warehouse_path = warehouse_path.resolve()
         self.readers = {}
         self.wh, self.maps, _ = self.reader(self.warehouse_path)
@@ -785,59 +846,46 @@ def _process_single_session(
             _, _, linked_maps = run.reader(linked_path)
         maps = (*run.maps, *linked_maps)
         _, cutoff = state_at_cutoff(config)
-        cache = EvidenceCache(freshness) if freshness and linked_maps else None
-        if cache is not None and not cache.enabled():
-            cache = None
-        cached = None
         with closing(open_readonly_sqlite(db_path)) as db:
             db.execute('PRAGMA temp_store=MEMORY')
             db.execute('BEGIN')
-            assignments = _blind_box_assignments(run.wh, db, config, cutoff)
+            assignments = _blind_box_assignments(run.wh, db, config, cutoff, run.blind_rows)
             if assignments is None:
                 return {'status': 'skipped_warehouse_window_mismatch'}
-            inputs = _SummaryInput(db, config, cutoff, bool(linked_maps))
-            fingerprint = None
-            if freshness:
-                # warm 路径只做字节哈希扫描，不解码；失效后才付出解码代价。
-                fingerprint, _ = inputs.fingerprint_and_source(decode=False)
-                basis = {
-                    'files': files, 'source': fingerprint, 'cutoff': cutoff,
-                    'linked': bool(linked_maps), 'blind': hashlib.sha256(encoded(sorted(assignments.items()))).hexdigest(),
-                }
-                outcome = freshness.outcome(workspace, basis, maps)
-                if outcome is not None:
-                    return {'status': outcome, 'cached': True}
-            if cache is not None:
-                packed = cache.read(workspace, fingerprint, config['start_utc'], cutoff)
-                if packed is not None:
-                    try:
-                        cached = _unpack_evidence(packed)
-                    except (TypeError, ValueError, KeyError):
-                        pass
-                    del packed
-            if cached is None:
-                _, source = inputs.fingerprint_and_source()
+            blind = hashlib.sha256(encoded(sorted(assignments.items()))).hexdigest()
+            pack = _load_pack(db, config, cutoff, bool(linked_maps), workspace, run, execute=execute)
+            for current in (pack, None) if pack else (None,):
+                inputs = None if current else _SummaryInput(db, config, cutoff, bool(linked_maps))
+                if freshness:
+                    # 收据命中时不解码：线索包只核对摘要，完整读取只做字节哈希扫描。
+                    fingerprint = current.digest if current else inputs.fingerprint_and_source(decode=False)[0]
+                    basis = {'files': files, 'source': fingerprint, 'cutoff': cutoff,
+                             'linked': bool(linked_maps), 'blind': blind}
+                    outcome = freshness.outcome(workspace, basis, maps)
+                    if outcome is not None:
+                        return {'status': outcome, 'cached': True}
+                if current:
+                    source, gift_evidence, scoped_evidence = _pack_source(current.load())
+                else:
+                    source, gift_evidence, scoped_evidence = inputs.fingerprint_and_source()[1], None, None
+                tracked, accesses = trace(maps) if freshness else (maps, None)
+                # 线索包已去掉待消解弹幕，是否需要叠加以建包时的判断为准。
+                overlay = gift_evidence is not None if current else any(
+                    item.get('identity_status') == 'unresolved' for _, _, item in source['items'])
+                if linked_maps and overlay:
+                    # 与 read_session_source 一样先叠加再裁剪；后续证据可能参与旧礼物推断。
+                    names, md5, faces, crc = tracked[3:]
+                    source, _ = overlay_session_gift_identities(source, names, md5, faces, evidence=gift_evidence)
+                    if not current:
+                        source, _ = overlay_session_danmaku_identities(source, names, crc)
+                guard_display_count = sum(epoch(config['start_utc']) <= epoch(at) <= cutoff
+                                          for at in source.get('guard_display_times', ()))
+                source = scope_source(source, config['start_utc'], cutoff)
+                resolved, counters = overlay_session_gift_identities(
+                    source, *tracked[:3], assignments, evidence=scoped_evidence)
+                if not (current and linked_maps and _uses_session_name(resolved, (maps[0], linked_maps[0]))):
+                    break
 
-        gift_evidence = dan_evidence = scoped_evidence = None
-        if cached is not None:
-            source, gift_evidence, dan_evidence, scoped_evidence = cached
-        elif (cache is not None and execute and len(source['raw']) >= _EVIDENCE_MIN_RAW
-              and any(item.get('identity_status') == 'unresolved' for _, _, item in source['items'])):
-            packed = _pack_evidence(source, config['start_utc'], cutoff)
-            cache.write(workspace, fingerprint, config['start_utc'], cutoff, packed)
-            _, gift_evidence, dan_evidence, scoped_evidence = _unpack_evidence(packed)
-            del packed
-
-        tracked, accesses = trace(maps) if freshness else (maps, None)
-        if linked_maps and any(item.get('identity_status') == 'unresolved' for _, _, item in source['items']):
-            # 与 read_session_source 一样先叠加再裁剪；后续证据可能参与旧礼物推断。
-            names, md5, faces, crc = tracked[3:]
-            source, _ = overlay_session_gift_identities(source, names, md5, faces, evidence=gift_evidence)
-            source, _ = overlay_session_danmaku_identities(source, names, crc, evidence=dan_evidence)
-        guard_display_count = sum(epoch(config['start_utc']) <= epoch(at) <= cutoff
-                                  for at in source.get('guard_display_times', ()))
-        source = scope_source(source, config['start_utc'], cutoff)
-        resolved, counters = overlay_session_gift_identities(source, *tracked[:3], assignments, evidence=scoped_evidence)
         # 人工归属与发布分支同源：无效文件按自动归属继续，并计入回退。
         override_fallback = False
         try:
@@ -851,14 +899,14 @@ def _process_single_session(
         actual_count = sum(row['gift_count'] for row in locked_gift_summary)
 
         def remember(expected_files, *, outcome='fresh'):
-            if execute and freshness:
+            # 人工归属未能应用时不留收据，修好文件后必须重算。
+            if execute and freshness and not override_fallback:
                 after = _artifact_basis(workspace)
                 if after == expected_files:
                     freshness.remember(workspace, {**basis, 'files': after}, maps, accesses, outcome=outcome)
 
         def skip_accounting_mismatch():
-            if not override_fallback:
-                remember(files, outcome=ACCOUNTING_MISMATCH)
+            remember(files, outcome=ACCOUNTING_MISMATCH)
             return {'status': ACCOUNTING_MISMATCH, 'recomputed': True}
 
         interactive_count = sum(
@@ -1021,9 +1069,26 @@ def backfill_local_pages(
         if execute and freshness_dir is not None:
             _state_lock(stack, freshness_dir / '.lock')
         freshness = Freshness(freshness_dir, warehouse_path) if freshness_dir is not None else None
-        run = _ReadRun(stack, warehouse_path)
+        if freshness is None:
+            run = _ReadRun(stack, warehouse_path)
+        else:
+            run = _ReadRun(stack, warehouse_path, packs=PackStore(freshness),
+                           links_path=_prepare_links(stack, freshness_dir, databases[1:], execute))
+            run.blind_rows = _blind_box_rows(run.wh)
         return _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_seconds, summary_only,
                                workers=workers)
+
+
+def _prepare_links(stack, freshness_dir, databases, execute):
+    """补扫关联索引；预演在临时副本上补，不写收据目录。"""
+    path = freshness_dir / 'links-v1.sqlite3'
+    if not execute:
+        temp = Path(stack.enter_context(tempfile.TemporaryDirectory())) / path.name
+        if path.is_file():
+            shutil.copyfile(path, temp)
+        path = temp
+    update_links(path, [db for db in databases if db.is_file()], open_readonly_sqlite)
+    return path
 
 
 def _state_lock(stack, path):
@@ -1066,7 +1131,7 @@ def _release_pool():
         stack.close()
 
 
-def _pool_init(warehouse, freshness_dir):
+def _pool_init(warehouse, freshness_dir, links_path=None, blind_rows=None):
     from multiprocessing.util import Finalize
 
     _release_pool()
@@ -1074,33 +1139,39 @@ def _pool_init(warehouse, freshness_dir):
     finalizer = Finalize(stack, stack.close, exitpriority=10)
     warehouse_path = Path(warehouse)
     freshness_path = Path(freshness_dir) if freshness_dir else None
-    run = _ReadRun(stack, warehouse_path)
     fresh = Freshness(freshness_path, warehouse_path) if freshness_path is not None else None
+    run = _ReadRun(stack, warehouse_path, links_path=links_path, blind_rows=blind_rows,
+                   packs=PackStore(fresh) if fresh else None)
     _POOL.update(stack=stack, finalizer=finalizer, warehouse=warehouse_path, freshness_dir=freshness_path,
                  run=run, freshness=fresh)
 
 
 def _run_session_task(task):
     """并行 worker 入口：复用进程内只读取器与收据环境；异常原样上抛以终止整轮。"""
-    mode, entry_str, raw_target, execute = task
-    entry = Path(entry_str)
+    return _run_session(_POOL['run'], _POOL['freshness'], *task)
+
+
+def _run_session(run, freshness, mode, entry, raw_target, execute):
+    # 本地异常直接上抛（与旧语义一致）：写回失败自动回滚等完整性信号不能被当作普通计数吞掉。
+    # 远程发布按场次容错：单个 SSH/目标异常只计入 remote_failed，不终止整轮。
+    entry = Path(entry)
     started = time.monotonic()
-    run = _POOL['run']
-    freshness = _POOL['freshness']
     if mode == 'local':
-        outcome = _process_single_session(entry, run, execute=execute, freshness=freshness)
+        outcome = dict(_process_single_session(entry, run, execute=execute, freshness=freshness))
     else:
         from .warehouse_remote_backfill import _session as remote_session
 
-        def dictionary():
-            return _identity_dictionary(run)
-
         try:
-            status = remote_session(entry, run.warehouse_path, dictionary, execute, raw_target)
-            outcome = {'status': status}
+            outcome = {'status': remote_session(entry, run.warehouse_path, lambda: _identity_dictionary(run),
+                                                execute, raw_target, run=run, freshness=freshness)}
         except Exception as exc:  # noqa: BLE001
-            outcome = {'status': 'remote_failed', 'error': f'{type(exc).__name__}: {exc}'}
-    outcome = dict(outcome)
+            # 子进程异常的文本带整段远端脚本，只留退出码和 stderr 结尾。
+            code = getattr(exc, 'returncode', None)
+            detail = f'exit {code}' if code is not None else str(exc)
+            stderr = getattr(exc, 'stderr', None) or b''
+            stderr = stderr.decode(errors='replace') if isinstance(stderr, bytes) else str(stderr)
+            outcome = {'status': 'remote_failed',
+                       'error': ' | '.join(filter(None, (f'{type(exc).__name__}: {detail[:300]}', stderr.strip()[-300:])))}
     outcome['seconds'] = round(time.monotonic() - started, 3)
     return outcome
 
@@ -1136,6 +1207,7 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         'skipped_local_entry_error': 0,
     }
     changed_sessions: list[dict[str, Any]] = []
+    failures: list[dict[str, str]] = []
     entries = [entry for root in roots for entry in sorted(root.iterdir())
                if not entry.is_symlink() and entry.is_dir()]
     entries_by_key = {digest(str(entry)): entry for entry in entries}
@@ -1207,6 +1279,9 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
             else:
                 changed_sessions.append({'session': entry.name, **{
                     k: v for k, v in outcome.items() if k not in ('files', 'before', 'target')}})
+        if 'error' in outcome:
+            # 失败必须可追查：精简输出也保留场次名与错误。
+            failures.append({'session': entry.name, 'status': st, 'error': outcome['error']})
         processed += 1
         seconds = outcome.get('seconds')
         if st == ACCOUNTING_MISMATCH:
@@ -1216,31 +1291,11 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         if seconds is not None:
             max_session_seconds = max(max_session_seconds, seconds)
 
-    def run_one(entry, kind, raw_target):
-        # 本地异常直接上抛（与旧语义一致）：写回失败自动回滚等完整性信号不能被当作普通计数吞掉。
-        # 远程发布按场次容错：单个 SSH/目标异常只计入 remote_failed，不终止整轮。
-        session_started = time.monotonic()
-        if kind == 'local':
-            outcome = dict(_process_single_session(entry, run, execute=execute, freshness=freshness))
-        else:
-            from .warehouse_remote_backfill import _session as remote_session
-
-            def dictionary():
-                return _identity_dictionary(run)
-
-            try:
-                status = remote_session(entry, run.warehouse_path, dictionary, execute, raw_target)
-                outcome = {'status': status}
-            except Exception as exc:  # noqa: BLE001
-                outcome = {'status': 'remote_failed', 'error': f'{type(exc).__name__}: {exc}'}
-        outcome['seconds'] = round(time.monotonic() - session_started, 3)
-        return outcome
-
     if workers <= 1:
         for index, (entry, mode, _front) in enumerate(work):
             if budget_seconds is not None and time.monotonic() - started >= budget_seconds:
                 break
-            outcome = run_one(entry, mode[0], mode[1])
+            outcome = _run_session(run, freshness, mode[0], entry, mode[1], execute)
             absorb(outcome, entry, local=mode[0] == 'local')
             note_completion(index)
     else:
@@ -1253,7 +1308,8 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context('spawn'),
                                  initializer=_pool_init,
                                  initargs=(str(run.warehouse_path),
-                                           str(freshness.directory) if freshness is not None else None)) as pool:
+                                           str(freshness.directory) if freshness is not None else None,
+                                           run.links_path, run.blind_rows)) as pool:
             futures: dict[Any, int] = {}
 
             def drain(done):
@@ -1288,6 +1344,7 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         'dictionary_known_uids': len(run.maps[0]),
         'dictionary_unique_faces': len(run.maps[2]),
         'counts': counts,
+        'failures': failures,
         'progress': {'processed': processed, 'candidates': len(work), 'freshness_enabled': freshness is not None,
                      'budget_exhausted': processed < len(work), 'recomputed': recomputed,
                      'max_session_seconds': round(max_session_seconds, 3),

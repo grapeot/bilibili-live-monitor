@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 # 改动来源投影、身份叠加、汇总、渲染或验证规则时递增。
-POLICY_VERSION = 3
+POLICY_VERSION = 4
 ACCOUNTING_MISMATCH = 'skipped_accounting_mismatch'
 _HEX = re.compile(r'[0-9a-f]{64}')
 
@@ -24,10 +24,14 @@ def digest(value):
 
 
 def write_private_json(path: Path, value):
+    write_private_bytes(path, encoded(value))
+
+
+def write_private_bytes(path: Path, content: bytes):
     fd, temp = tempfile.mkstemp(prefix='.' + path.name + '.', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as handle:
-            handle.write(encoded(value))
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, path)
