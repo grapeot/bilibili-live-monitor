@@ -1192,6 +1192,7 @@ def _backfill_pages(run, roots, started, execute, freshness, checkpoint, budget_
         'skipped_not_completed': 0,
         'skipped_not_local_only': 0,
         'skipped_not_remote': 0,
+        'skipped_never_published': 0,
         'skipped_missing_files': 0,
         'skipped_locked': 0,
         'skipped_unverified': 0,
