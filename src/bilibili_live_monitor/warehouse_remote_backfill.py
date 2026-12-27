@@ -10,6 +10,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import urllib.error
 from collections import Counter
 from contextlib import ExitStack, closing
 from datetime import datetime
@@ -107,6 +108,23 @@ def _publish(config, transaction):
                     shlex.join(['python3', '-c', _REMOTE_INSTALL, directory.rstrip('/')])],
                    input=json.dumps({key: transaction[key] for key in ('before', 'files')}).encode(),
                    capture_output=True, check=True, timeout=45)
+
+
+def _never_published(config, workflow):
+    """整场没有录制、从未上线过，且远端两个文件都确实不存在；其余 404 仍按失败处理。"""
+    # last_verified_snapshot.json 在首次上传前写入；没有它才说明直播中从未尝试上传。
+    if (workflow.get('media_status') != 'no_media' or workflow.get('ready')
+            or (Path(config['workspace']) / 'last_verified_snapshot.json').exists()):
+        return False
+    for name in FILES:
+        try:
+            read_remote_artifact(config, name)
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+        else:
+            return False
+    return True
 
 
 def _hash(data):
@@ -328,6 +346,9 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None, 
     wf_path = workspace / 'workflow.json'
     if not cfg_path.is_file() or not wf_path.is_file():
         return 'skipped_missing_files'
+    # 未收尾的场次由 runner 持锁，属正常；已收尾仍被占用才记 skipped_locked。
+    if json.loads(wf_path.read_text()).get('stage') not in ('completed', 'attention'):
+        return 'skipped_not_completed'
     with ExitStack() as stack:
         if execute:
             try:
@@ -442,6 +463,8 @@ def _session(workspace, warehouse, dictionary, execute, target, fallbacks=None, 
         files = local_files
         extra_tx = {}
         if stage == 'attention':
+            if _never_published(config, workflow):
+                return 'skipped_never_published'
             # 终审超时进入 attention 时，本地 public 可能已导出离线草稿而远端仍停留在直播末版；
             # 按远端现网副本独立就地修补送礼身份，不把未完成终审的本地草稿覆盖到公开页。
             remote_bytes = {name: read_remote_artifact(config, name) for name in FILES}

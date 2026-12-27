@@ -1,6 +1,8 @@
+import fcntl
 import json
 import sqlite3
 import subprocess
+import urllib.error
 from contextlib import suppress
 from pathlib import Path
 
@@ -667,3 +669,60 @@ def test_published_session_sees_guard_payment_after_cutoff(published, delay):
     assert backfill_remote_pages(warehouse, [page.parent])['counts'] == {'would_publish': 1}
     result = bf.backfill_local_pages(warehouse, [page.parent], freshness_dir=cache)
     assert result['counts']['would_publish'] == 1
+
+
+@pytest.mark.parametrize('ready, media, codes, expected', [
+    (None, 'no_media', (404, 404), 'skipped_never_published'),
+    (True, 'no_media', (404, 404), 'remote_failed'),
+    (None, None, (404, 404), 'remote_failed'),
+    (None, 'no_media', (503, 503), 'remote_failed'),
+    (None, 'no_media', (404, 503), 'remote_failed'),
+    (None, 'no_media', (None, 404), 'remote_failed'),
+    (None, 'no_media', (404, None), 'remote_failed'),
+])
+def test_only_never_published_empty_session_may_be_missing_remotely(published, monkeypatch, ready, media, codes,
+                                                                    expected):
+    from bilibili_live_monitor import warehouse_remote_backfill as remote
+
+    _, warehouse, page, cache = published
+    (page / 'workflow.json').write_text(json.dumps({'stage': 'attention', 'media_status': media, 'ready': ready}))
+    before = {p: p.read_bytes() for p in page.rglob('*') if p.is_file()}
+
+    def read(config, name):
+        code = codes[remote.FILES.index(name)]
+        if code:
+            raise urllib.error.HTTPError(config['url'] + name, code, 'error', None, None)
+        return (page / 'public' / name).read_bytes()
+
+    monkeypatch.setattr(remote, 'read_remote_artifact', read)
+    monkeypatch.setattr(remote, '_publish', lambda *_: pytest.fail('不应发布'))
+    result = bf.backfill_local_pages(warehouse, [page.parent], freshness_dir=cache, execute=True)
+    assert result['counts'][expected] == 1
+    assert len(result['failures']) == (expected == 'remote_failed')
+    assert all(p.read_bytes() == data for p, data in before.items())
+
+
+def test_attempted_upload_keeps_missing_page_a_failure(published, monkeypatch):
+    from bilibili_live_monitor import warehouse_remote_backfill as remote
+
+    _, warehouse, page, cache = published
+    (page / 'workflow.json').write_text(json.dumps({'stage': 'attention', 'media_status': 'no_media'}))
+    (page / 'last_verified_snapshot.json').write_text('{}')
+
+    def missing(config, name):
+        raise urllib.error.HTTPError(config['url'] + name, 404, 'error', None, None)
+
+    monkeypatch.setattr(remote, 'read_remote_artifact', missing)
+    result = bf.backfill_local_pages(warehouse, [page.parent], freshness_dir=cache, execute=True)
+    assert result['counts']['remote_failed'] == 1
+
+
+@pytest.mark.parametrize('stage, expected', [
+    ('offline_review', 'skipped_not_completed'), ('completed', 'skipped_locked'), ('attention', 'skipped_locked')])
+def test_held_lock_only_counts_after_the_session_is_finished(published, stage, expected):
+    _, warehouse, page, cache = published
+    (page / 'workflow.json').write_text(json.dumps({'stage': stage}))
+    with (page / 'workflow.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = bf.backfill_local_pages(warehouse, [page.parent], freshness_dir=cache, execute=True)
+    assert result['counts'][expected] == 1

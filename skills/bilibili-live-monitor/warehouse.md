@@ -66,6 +66,8 @@ bili-live warehouse backfill-pages \
 
 返回结果里的 `failures` 列出远程发布失败的场次与错误，错误文本可能含远端主机与目录，只写入私有报告；`progress.budget_exhausted` 为真表示预算内没有跑完，应视为未完成。
 
+已发布场次有两种情况不算失败：还在直播或收尾的记 `skipped_not_completed`，收尾后由下一轮处理；整场没有录制、从未尝试上传且远端两个文件都返回 404 的记 `skipped_never_published`。曾上传过的页面返回 404 仍记 `remote_failed`，已收尾却仍被占用的仍记 `skipped_locked`。
+
 ## 本地匿名看板回填五条硬边界
 
 1. **范围限定**：仅处理 `workflow.json` 为 `stage == "completed"` 或「`stage == "attention"` 且 `state.json` 已下播封口（`phase == "completed"` 或 `stop_intent == true`）且现有快照通过原生校验」，同时 `config.json` 为 `local_only == true` 的场次；直播中、未封口、收尾中或带远端发布的场次一律跳过。对 `attention` 场次回填不写 `workflow.json` 的 `final_artifacts`。

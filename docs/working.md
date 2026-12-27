@@ -1,5 +1,11 @@
 # 工作记录
 
+## 页面回填不再把正常跳过算成失败
+
+- 已发布场次先看阶段再取锁：直播中或收尾中的场次由 runner 持锁，记 `skipped_not_completed`，不再记 `skipped_locked`。取锁后仍重新核对阶段。
+- 新增 `skipped_never_published`：须同时满足 `media_status == "no_media"`、`workflow.json` 没有 `ready`、场次目录没有首次上传前写入的 `last_verified_snapshot.json`、远端两个文件都返回 404。上线过的页面丢失、其他 HTTP 错误、只缺一个文件，都仍按失败处理。
+- 不能靠把单场 `local_only` 改成 true 来绕过：控制端每轮按房间设置覆盖场次配置。
+
 ## 页面回填改为增量
 
 - 起因：已关联数仓的场次每晚都从开播读到今天，新开播又让同房间所有旧场次的输入指纹变化，读取量随场次数平方增长，固定预算内跑不完全部场次。
