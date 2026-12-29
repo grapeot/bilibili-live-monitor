@@ -19,6 +19,8 @@ description: 在Apple Silicon Mac运行B站常驻录制平台，通过AI控制�
 
 需要查询 B 站限时热门榜、读取结榜倒计时或发现高分候选房时，见[限时热门榜](hot-rank.md)。`bili-live hot-rank` 只匿名查询一次并输出 JSON。
 
+需要只读查询单房大航海月榜/周榜/总榜（免登录或可选登录态读取本人及前后一名亲密度分）或扫描本账号全站在船房间的榜单位置（纯 HTTP GET，零进房）时，见[大航海榜单查询](guard-rank.md)。`bili-live guard-rank room/mine` 不打开直播间页面，遇风控立即熔断。
+
 需要免登录只读查询单个 B 站主播的基础画像（粉丝、投稿、粉丝团、大航海、直播分区）以及 LAPLACE 公会归属和可选历史曲线时，见[主播画像与公会查询](anchor-profile.md)。`bili-live anchor-profile` 不启动 Chrome、不修改采集或数仓，遇第三方边缘质询立即熔断并保留 B 站官方字段。
 
 已准备的双人PK视频需要补比分、倒计时与连线状态时，见[离线PK条回放](pk-bar.md)，使用 `pk-bar plan/render/verify`，不修改采集器。
