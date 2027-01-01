@@ -266,3 +266,226 @@ def test_zero_duration_without_media_is_explicit_not_success(tmp_path):
         run_offline(config, {'cutoff': 1})
     assert not (tmp_path / 'offline/completed.json').exists()
     assert (tmp_path / 'offline/manifest.json').exists()
+
+
+def _ogg_page(body, *, header_type, granule, serial, seq):
+    from bilibili_live_monitor.session_offline import _ogg_crc32
+
+    lacing = []
+    remaining = len(body)
+    while remaining >= 255:
+        lacing.append(255)
+        remaining -= 255
+    lacing.append(remaining)
+    header = (
+        b'OggS'
+        + bytes([0, header_type])
+        + int(granule).to_bytes(8, 'little', signed=True)
+        + int(serial).to_bytes(4, 'little')
+        + int(seq).to_bytes(4, 'little')
+        + b'\x00\x00\x00\x00'
+        + bytes([len(lacing)])
+        + bytes(lacing)
+    )
+    page = header + body
+    crc = _ogg_crc32(page).to_bytes(4, 'little')
+    return page[:22] + crc + page[26:]
+
+
+def _opus_header_only_bytes(*, extra_audio_page=False, corrupt_crc=False, trailing=b''):
+    opus_head = b'OpusHead' + bytes([1, 1]) + (312).to_bytes(2, 'little') + (48000).to_bytes(4, 'little') + b'\x00\x00\x00'
+    vendor = b'synthetic'
+    opus_tags = b'OpusTags' + len(vendor).to_bytes(4, 'little') + vendor + (0).to_bytes(4, 'little')
+    page0 = _ogg_page(opus_head, header_type=0x02, granule=0, serial=42, seq=0)
+    page1 = _ogg_page(opus_tags, header_type=0x00, granule=0, serial=42, seq=1)
+    if corrupt_crc:
+        page1 = page1[:22] + bytes([page1[22] ^ 0xFF]) + page1[23:]
+    data = page0 + page1
+    if extra_audio_page:
+        data += _ogg_page(b'\xf8\xff\xfe', header_type=0x04, granule=960, serial=42, seq=2)
+    return data + trailing
+
+
+def _row_for_file(path, *, sealed='probe_failed', wall_start=100):
+    stat = path.stat()
+    return {
+        'path': str(path),
+        'size': stat.st_size,
+        'mtime_ns': stat.st_mtime_ns,
+        'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+        'sealed': sealed,
+        'wall_start': wall_start,
+    }
+
+
+def test_header_only_ogg_opus_stub_excluded_and_original_preserved(tmp_path):
+    stub = tmp_path / 'stub.opus'
+    payload = _opus_header_only_bytes()
+    stub.write_bytes(payload)
+    os.utime(stub, (0, 0))
+    row = _row_for_file(stub, sealed='probe_failed', wall_start=100)
+    valid = {'wall_start': 155, 'size': 42, 'sealed': 'sealed_readable'}
+    manifest = {'cutoff': 1000, 'rows': [row, valid]}
+    config = {'workspace': str(tmp_path), 'recording_segment_seconds': 300}
+    exclude_empty(manifest, config)
+    assert manifest['rows'] == [valid] and valid['wall_start'] == 155
+    excluded = manifest['excluded_empty_sources']
+    assert len(excluded) == 1
+    assert excluded[0]['reason'] == 'verified_header_only_ogg_opus_no_media'
+    assert excluded[0]['gap_end_utc'].endswith('02:35+00:00')
+    assert stub.exists() and stub.read_bytes() == payload
+    stub.write_bytes(payload + b'x')
+    with pytest.raises(ValueError):
+        exclude_empty(manifest, config)
+
+
+def test_header_only_ogg_opus_stub_guards_against_unsafe_exclusion(tmp_path):
+    config = {'workspace': str(tmp_path), 'recording_segment_seconds': 300, 'seal_seconds': 300}
+
+    # 1. Unstable stub (recent mtime) must raise instead of excluding.
+    fresh = tmp_path / 'fresh.opus'
+    fresh.write_bytes(_opus_header_only_bytes())
+    manifest = {'cutoff': 1000, 'rows': [_row_for_file(fresh, sealed='probe_failed')]}
+    with pytest.raises(RuntimeError, match='尚未稳定'):
+        exclude_empty(manifest, config)
+
+    # 2. probe_timeout must NOT be excluded even on a stable header-only stub.
+    timeout_stub = tmp_path / 'timeout.opus'
+    timeout_stub.write_bytes(_opus_header_only_bytes())
+    os.utime(timeout_stub, (0, 0))
+    row_timeout = _row_for_file(timeout_stub, sealed='probe_timeout')
+    manifest = {'cutoff': 1000, 'rows': [row_timeout]}
+    exclude_empty(manifest, config)
+    assert manifest['rows'] == [row_timeout] and manifest['excluded_empty_sources'] == []
+
+    # 3. Any audio packet page, corrupt CRC, truncated page, chained stream, or trailing bytes must NOT be excluded.
+    header_only = _opus_header_only_bytes()
+    for name, content in (
+        ('with_audio.opus', _opus_header_only_bytes(extra_audio_page=True)),
+        ('bad_crc.opus', _opus_header_only_bytes(corrupt_crc=True)),
+        ('truncated.opus', header_only[:-3]),
+        ('chained.opus', header_only + header_only),
+        ('trailing.opus', _opus_header_only_bytes(trailing=b'\x00')),
+        ('not_opus.mkv', header_only),
+    ):
+        candidate = tmp_path / name
+        candidate.write_bytes(content)
+        os.utime(candidate, (0, 0))
+        row = _row_for_file(candidate, sealed='probe_failed')
+        manifest = {'cutoff': 1000, 'rows': [row]}
+        exclude_empty(manifest, config)
+        assert manifest['rows'] == [row] and manifest['excluded_empty_sources'] == []
+
+    # 3b. Independent RFC 3533 Ogg CRC-32 check vector (poly 0x04C11DB7, MSB-first, init 0, no final XOR).
+    from bilibili_live_monitor.session_offline import _ogg_crc32
+
+    assert _ogg_crc32(b'123456789') == 0x89A1897F
+
+    # 4. Frozen finalization plan must refuse exclusion.
+    frozen_stub = tmp_path / 'frozen.opus'
+    frozen_stub.write_bytes(_opus_header_only_bytes())
+    os.utime(frozen_stub, (0, 0))
+    (tmp_path / 'talk_finalize').mkdir()
+    (tmp_path / 'talk_finalize/plan.json').write_text('{}')
+    manifest = {'cutoff': 1000, 'rows': [_row_for_file(frozen_stub, sealed='probe_failed')]}
+    with pytest.raises(ValueError, match='终审已冻结'):
+        exclude_empty(manifest, config)
+
+
+def test_run_offline_only_header_only_opus_stub_raises_no_media(tmp_path, monkeypatch):
+    from bilibili_live_monitor import offline_asr
+
+    root = tmp_path / 'media'
+    root.mkdir()
+    stub = root / 'a-20300101T000005Z-b-00000.opus'
+    stub.write_bytes(_opus_header_only_bytes())
+    os.utime(stub, (0, 0))
+
+    def fake_probe(recording_root, path):
+        stat = path.stat()
+        return {
+            'path': str(path), 'room_id': '123456', 'name': path.name,
+            'suffix': path.suffix.lower(), 'size': stat.st_size,
+            'mtime_ns': stat.st_mtime_ns,
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+            'sealed': 'probe_failed', 'probe_ok': False, 'duration_sec': None,
+            'error': 'synthetic: End of file\n',
+        }
+
+    monkeypatch.setattr(offline_asr, 'probe', fake_probe)
+    config = {
+        'workspace': str(tmp_path),
+        'recording_root': str(root),
+        'start_utc': '2030-01-01T00:00:00+00:00',
+        'recording_segment_seconds': 300,
+        'room_id': '123456',
+    }
+    with pytest.raises(NoMediaError, match='无音频空录制文件'):
+        run_offline(config, {'cutoff': 1893456100})
+    manifest = json.loads((tmp_path / 'offline/manifest.json').read_text())
+    assert manifest['rows'] == []
+    assert len(manifest['excluded_empty_sources']) == 1
+    assert manifest['excluded_empty_sources'][0]['reason'] == 'verified_header_only_ogg_opus_no_media'
+
+
+def test_run_offline_excludes_header_only_stub_and_verifies_remaining_segments(tmp_path, monkeypatch):
+    import struct
+
+    from bilibili_live_monitor import offline_asr
+    from bilibili_live_monitor.session_offline import verify_offline
+
+    root = tmp_path / 'media'
+    root.mkdir()
+    stub = root / 'a-20300101T000005Z-aa-00000.opus'
+    valid = root / 'a-20300101T000010Z-bb-00000.opus'
+    stub.write_bytes(_opus_header_only_bytes())
+    valid.write_bytes(b'synthetic-valid-opus')
+    os.utime(stub, (0, 0))
+    os.utime(valid, (0, 0))
+
+    def fake_probe(recording_root, path):
+        stat = path.stat()
+        is_stub = path == stub
+        return {
+            'path': str(path), 'room_id': '123456', 'name': path.name,
+            'suffix': path.suffix.lower(), 'size': stat.st_size,
+            'mtime_ns': stat.st_mtime_ns,
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+            'sealed': 'probe_failed' if is_stub else 'sealed_readable',
+            'probe_ok': not is_stub,
+            'duration_sec': None if is_stub else 2.0,
+            'error': 'synthetic: End of file\n' if is_stub else None,
+        }
+
+    class Worker:
+        def __init__(self, *a):
+            self.model = 'synthetic'
+        def start(self):
+            pass
+        def close(self):
+            pass
+        def request(self, *a):
+            return {'text': 'synthetic line'}
+
+    monkeypatch.setattr(offline_asr, 'probe', fake_probe)
+    monkeypatch.setattr(offline_asr, 'Worker', Worker)
+    monkeypatch.setattr(offline_asr, 'decode_pcm', lambda *a: struct.pack('<f', 0.1) * 32000)
+    start_utc = '2030-01-01T00:00:00+00:00'
+    cutoff = 1893456020
+    config = {
+        'workspace': str(tmp_path),
+        'recording_root': str(root),
+        'start_utc': start_utc,
+        'recording_segment_seconds': 300,
+        'room_id': '123456',
+        'asr_python': 'synthetic',
+        'asr_model': 'synthetic',
+    }
+    destination = run_offline(config, {'cutoff': cutoff})
+    config['offline_segments'] = destination
+    marker = verify_offline(config, cutoff)
+    assert marker['files'] == 1 and marker['segments'] == 1
+    manifest = json.loads((tmp_path / 'offline/manifest.json').read_text())
+    assert [r['name'] for r in manifest['rows']] == [valid.name]
+    assert [r['name'] for r in manifest['excluded_empty_sources']] == [stub.name]
+    assert manifest['excluded_empty_sources'][0]['reason'] == 'verified_header_only_ogg_opus_no_media'
