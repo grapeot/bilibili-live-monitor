@@ -46,18 +46,7 @@ def bar_ratio(left, right, minimum=16):
     return min(100-bound, max(bound, ratio)) / 100
 
 
-def make_plan(database, room, pk_id, video, video_start, font, *, connection=None):
-    origin = epoch(video_start)
-    database, video, font = (Path(p).resolve(strict=True) for p in (database, video, font))
-    info = media_info(video)
-    videos = [s for s in info['streams'] if s['codec_type'] == 'video']
-    if len(videos) != 1 or not any(s['codec_type'] == 'audio' for s in info['streams']):
-        raise ValueError('需要单视频轨及音轨')
-    duration = float(info['format']['duration'])
-    if not 0 < duration <= 7200:
-        raise ValueError('支持最多两小时的有限录像')
-    if connection is not None and not 0 <= connection[0] < connection[1] <= duration:
-        raise ValueError('连线区间须位于录像内')
+def read_snapshots(database, room, pk_id, origin, duration):
     # 读时间范围有限且沿用room/time索引；消息中的pk_id再做精确过滤。
     lower = datetime.fromtimestamp(origin-900, timezone.utc).isoformat()
     upper = datetime.fromtimestamp(origin+duration+900, timezone.utc).isoformat()
@@ -109,12 +98,34 @@ def make_plan(database, room, pk_id, video, video_start, font, *, connection=Non
         snapshot = json.loads(json.dumps(state))
         snapshot.update(at=at, raw_event_id=ident, command=command)
         snapshots.append(snapshot)
-    if not snapshots or not any(len(s['members']) == 2 for s in snapshots):
+    if not snapshots or not any(s['members'] for s in snapshots):
+        raise ValueError('找不到该PK的成员状态，不能猜测')
+    return snapshots
+
+
+def require_pair(snapshots, room):
+    if not any(len(s['members']) == 2 for s in snapshots):
         raise ValueError('找不到该PK的双方状态，不能猜测')
     for snapshot in snapshots:
         members = snapshot['members']
         if members and (len(members) != 2 or sum(str(m['room_id']) == str(room) for m in members) != 1):
             raise ValueError('目前仅支持包含目标房间的双人PK')
+
+
+def make_plan(database, room, pk_id, video, video_start, font, *, connection=None):
+    origin = epoch(video_start)
+    database, video, font = (Path(p).resolve(strict=True) for p in (database, video, font))
+    info = media_info(video)
+    videos = [s for s in info['streams'] if s['codec_type'] == 'video']
+    if len(videos) != 1 or not any(s['codec_type'] == 'audio' for s in info['streams']):
+        raise ValueError('需要单视频轨及音轨')
+    duration = float(info['format']['duration'])
+    if not 0 < duration <= 7200:
+        raise ValueError('支持最多两小时的有限录像')
+    if connection is not None and not 0 <= connection[0] < connection[1] <= duration:
+        raise ValueError('连线区间须位于录像内')
+    snapshots = read_snapshots(database, room, pk_id, origin, duration)
+    require_pair(snapshots, room)
     return {'schema_version': 1, 'room': str(room), 'pk_id': str(pk_id),
             'video': str(video), 'video_sha256': sha_file(video), 'video_start': video_start,
             'font': str(font), 'font_sha256': sha_file(font), 'duration': duration,

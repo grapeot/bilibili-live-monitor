@@ -59,7 +59,9 @@ def guard_event(session, event_id, *, include_recorded_tail=False):
     if len(matches) != 1:
         raise ValueError('不能唯一绑定USER_TOAST_MSG_V2；不猜测昵称或动画')
     ident, raw = matches[0]
-    effect = positive(raw.get('effect_info', {}).get('ship_effect_id'))
+    # 提督等没有开船动画时，平台改用room_gift_effect_id；两者皆空才视为无动画。
+    info = raw.get('effect_info', {})
+    effect = positive(info.get('ship_effect_id') or info.get('room_gift_effect_id'))
     name = raw['sender_uinfo'].get('base', {}).get('name')
     if not isinstance(name, str) or not name.strip():
         raise ValueError('续舰消息缺少动态昵称')
