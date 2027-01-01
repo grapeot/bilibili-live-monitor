@@ -60,7 +60,7 @@ def test_source_effect_is_cut_not_overlaid(batch_case, tmp_path):  # noqa: F811
     args.exclude_event = [1, 3, 4, 5]
     plan = gift_batch.make_batch(args)
     scene, = plan['scenes']
-    assert scene['overlays'] == [] and scene['burned_in'] == [2]
+    assert scene['overlays'] == [] and [w['event_id'] for w in scene['burned_in']] == [2]
     assert plan['duration'] == pytest.approx(1, abs=.04)
     result = gift_batch.render_batch(plan, tmp_path/'out')
     assert result['source_shown_events'] == 1 and result['rendered_events'] == 0
@@ -109,3 +109,58 @@ def test_only_standard_archive_borders_are_trimmed(tmp_path, pad, expected):
     subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=white:s=320x240:d=1', '-vf', pad,
                     '-pix_fmt', 'yuv420p', str(path)], check=True)
     assert gift_media.trimmed_region(path, 0, 1, [320, 240]) == expected
+
+
+def test_deferred_effect_without_footage_is_reported_not_fatal(batch_case):  # noqa: F811
+    args, _ = batch_case
+    args.event_region, args.overlap = [], 'queue'
+    plan = gift_batch.make_batch(args)
+    status = {e['event_id']: e for e in plan['inventory']}
+    assert status[1]['status'] == 'planned'
+    assert status[4]['status'] == 'uncovered' and '排队顺延' in status[4]['reason']
+
+
+def test_long_queue_stays_within_scene_limit():
+    groups, dropped = gift_batch.arrange([entry(n, n*3, 6.) for n in range(1, 211)], lambda a, b: None,
+                                         queue=True, gap=0)
+    assert dropped and all('600秒' in reason for reason in dropped.values())
+    assert all(g['end']-g['start'] <= 600 for g in groups)
+    assert sum(len(g['events']) for g in groups)+len(dropped) == 210
+
+
+def test_burned_in_rejects_ignored_or_moved_windows(batch_case):  # noqa: F811
+    args, database = batch_case
+    args.event_region, args.overlap = [], 'queue'
+    args.burned_in = ['5=0,1']
+    with pytest.raises(ValueError, match='重复投递'):
+        gift_batch.make_batch(args)
+    args.burned_in, args.exclude_event = ['1=0,1'], [1]
+    with pytest.raises(ValueError, match='既登记'):
+        gift_batch.make_batch(args)
+    args.burned_in, args.exclude_event = ['1=-0.5,0.5'], [3, 4]
+    plan = gift_batch.make_batch(args)
+    scene, = plan['scenes']
+    effect, = scene['overlays']
+    assert effect['overlay']['at'] >= scene['burned_in'][0]['end']-1e-6
+    effect['overlay']['at'] -= effect['delay']
+    effect['delay'] = 0
+    with pytest.raises(ValueError, match='原片已带特效的时段重叠'):
+        gift_batch.validate_batch(plan)
+
+
+def test_blind_order_selection_covers_whole_order(monkeypatch):
+    from bilibili_live_monitor import gift_blind
+
+    def bind(session, ident, **_):
+        if ident == 9:
+            raise ValueError('非盲盒')
+        return {'event_ids': [1, 2, 3]}
+    monkeypatch.setattr(gift_blind, 'bind_event', bind)
+    assert gift_batch.expand_blind('x', {2: (0, 1), 9: (2, 3)}, False) == {1: (0, 1), 2: (0, 1), 3: (0, 1), 9: (2, 3)}
+
+
+def test_wide_effect_stays_inside_canvas():
+    left, _, width, _ = gift_render.effect_rect(
+        {'region': [0, 0, 1920, 1080], 'placement': 'center-fit', 'scale': 1.3, 'visible': [.2, .8]},
+        {'w': 1280, 'h': 720}, (1920, 1080))
+    assert left == 0 and width == 1920

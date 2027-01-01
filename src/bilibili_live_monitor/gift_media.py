@@ -228,7 +228,7 @@ def prepare_base(source, output, *, parameters='initial'):
         copy_with_header(target, switched, {'header_avcc': report['initial_avcc'],
                                             'initial_avcc': report['final_avcc']})
         switched.replace(target)
-    patch = report['status'] in ('repairable', 'mixed_parameters') and report['initial_avcc'] != report['header_avcc']
+    patch = parameters == 'final' or report['status'] in ('repairable', 'mixed_parameters') and report['initial_avcc'] != report['header_avcc']
     if file_stat(source) != before:
         raise ValueError('准备期间原始录像发生变化')
     result = {'prepared': str(target), 'selected_parameters': parameters, 'source': str(source), 'source_stat': before,

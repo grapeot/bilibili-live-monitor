@@ -69,8 +69,11 @@ def scene_layers(database, room, source_at, duration, profile=None):
                 raise ValueError('场景含双人PK；须以--pk-profile指定已认可样式，或用--no-pk明确不画')
         else:
             layer['kind'] = 'grid'
-            if not any(state for _, state in grid_track(layer)):
+            states = [state for _, state in grid_track(layer) if state]
+            if not states:
                 continue
+            for state in states:
+                columns(len(state))
             if profile is None:
                 raise ValueError('场景含多人PK；须以--pk-profile指定字体，或用--no-pk明确不画')
         layers.append({**layer, **profile})

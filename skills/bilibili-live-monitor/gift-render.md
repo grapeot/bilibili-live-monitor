@@ -148,14 +148,14 @@ bili-live gift-render batch-plan --session /PRIVATE/session --cache /PRIVATE/cac
   --catalog /PRIVATE/catalog.json --font /PRIVATE/font.ttf --canvas 1920x1080 \
   --before 0 --after 0.5 --min-value 1000 --trim-borders \
   --pk-profile /PRIVATE/pk_style/profile.json \
-  --burned-in 42=5.5,20.5 --prepared /PRIVATE/prepared > /PRIVATE/batch.json
+  --burned-in 42=5,20 --prepared /PRIVATE/prepared > /PRIVATE/batch.json
 ```
 
-- **重叠依次排队**：`--overlap queue`（默认）按赠送时间先后播放，前一个结束后下一个开始，底片与声音始终只向前走一遍，不为后面的礼物跳回去重播；顺延秒数写进各特效的 `delay`。需要同时叠加时用 `--overlap simultaneous`，并用 `--event-region` 摆开。排队位置是剪辑安排，不代表历史网页的实际播放时刻。
-- **放大**：`--effect-scale` 默认1.3，相对等比放入画面的尺寸；按动画可见内容限高，不会把内容放出画面上下边。单件 `plan/render` 同样支持。
+- **重叠依次排队**：`--overlap queue`（默认）按赠送时间先后播放，前一个结束后下一个开始，底片与声音始终只向前走一遍，不为后面的礼物跳回去重播；顺延秒数写进各特效的 `delay`。需要同时叠加时用 `--overlap simultaneous`，并用 `--event-region` 摆开。顺延后超出录像、碰到缺口或场景超过600秒的那件记 `uncovered` 并写明原因，其余照常。排队位置是剪辑安排，不代表历史网页的实际播放时刻。
+- **放大**：`--effect-scale` 默认1.3，相对等比放入画面的尺寸；按动画可见内容限高、按画面限宽，不会放出画面；用 `--region`/`--event-region` 指定了区域的不放大。单件 `plan/render` 同样支持。
 - **价值下限**：`--min-value` 按单条礼物的金额（元）筛，多月大航海按总额算；低于下限的记 `below_min_value`，不算缺失。缺价格的条目不会被当成低价丢掉。给了下限时，盲盒开出的高价结果按它自己的动画单独渲染，不重建整批开盒，汇报时要说明。`--exclude-event ID` 用于另行处理的事件。
-- **原片已带特效**：先看原片，主播端已把动画渲染进直播流的礼物用 `--burned-in ID=起,止`（相对送礼时刻的秒数，可为负）。该段直接取原片，不再叠加，也无法放大；排队会避开它。覆盖清单记 `shown_in_source`。判断方法：对送礼后约30秒每秒抽一帧拼成时间条，和礼物动画素材逐段对照，起止各留约0.5秒。多个礼物的动画可能排在同一段里，允许窗口重叠。主播端连送时可能少播或截短，按原片实际情况登记，不补。
-- **解码副本**：原片需要 `prepare` 时，把输出目录用 `--prepared` 交给批次计划，可重复。片内切换过画幅时，初始参数只能解切换前的画面；要用切换后的部分时加 `prepare --parameters final`。
+- **原片已带特效**：先看原片，主播端已把动画渲染进直播流的礼物用 `--burned-in ID=起,止`（相对送礼时刻的秒数，可为负）。该段直接取原片，不再叠加，也无法放大；排队会避开它。覆盖清单记 `shown_in_source`。判断方法：对送礼后约30秒每秒抽一帧拼成时间条，和礼物动画素材逐段对照，起止各留约0.5秒。多个礼物的动画可能排在同一段里，允许窗口重叠。盲盒批次指定其中任一结果即代表整批。主播端连送时可能少播或截短，按原片实际情况登记，不补。
+- **解码副本**：原片需要 `prepare` 时，把输出目录用 `--prepared` 交给批次计划，可重复。片内切换过画幅时，初始参数只能解切换前的画面；要用切换后的部分时加 `prepare --parameters final`。同一原片一个批次只能用一份副本，切换前后都有礼物时分两批做。
 - **归档黑边**：混合画幅归档把较小画面居中补黑边。`--trim-borders` 只裁掉恰好居中的5:4或16:9补边，其他黑边一律不动。
 
 ### PK 界面与图层顺序

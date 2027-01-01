@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from PIL import Image
+from test_gift_dynamic import font_path  # noqa: F401
 from test_gift_queue import pixels
 from test_gift_render import media_fixture  # noqa: F401
 
@@ -67,6 +68,21 @@ def test_visible_pk_without_style_is_refused(raw, count):
     add(count)
     with pytest.raises(ValueError, match='pk-profile'):
         pk_layers.scene_layers(path, '123', START.isoformat(), 4)
+
+
+def test_unsupported_size_fails_at_planning_and_real_grid_draws(raw, tmp_path, font_path):  # noqa: F811
+    path, add = raw
+    add(3)
+    with pytest.raises(ValueError, match='4至9'):
+        pk_layers.scene_layers(path, '123', START.isoformat(), 4)
+    layer = {'room': '123', 'duration': 2, 'font': str(font_path), 'snapshots': [
+        {'at': 0, 'status': 201, 'members': members(6)},
+        {'at': 1, 'status': 201, 'members': members(6, votes=12345)}]}
+    frames = pk_layers.write_grid(layer, [0, 0, 600, 480], tmp_path, 'g')
+    assert [(a, b) for _, a, b in frames] == [(0, 29), (30, 59)]
+    with Image.open(frames[1][0]) as image:
+        assert image.size == (600, 480) and image.getpixel((100, 100))[3] == 0
+        assert image.crop((0, 215, 100, 238)).getextrema()[3][1] == 255
 
 
 def test_effect_covers_grid_and_bar_covers_effect(tmp_path, media_fixture, monkeypatch):  # noqa: F811

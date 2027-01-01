@@ -73,12 +73,13 @@ def effect_rect(overlay, info, canvas):
     x, y, w, h = overlay['region']
     fit = min(w/info['w'], h/info['h'])
     top_edge, bottom_edge = overlay.get('visible', (0., 1.))
-    limit = canvas[1]*.98/((bottom_edge-top_edge)*info['h'])
+    limit = min(canvas[1]*.98/((bottom_edge-top_edge)*info['h']), canvas[0]/info['w'])
     scale = max(fit, min(fit*overlay.get('scale', 1), limit)) if overlay.get('scale', 1) > 1 else fit
     ew, eh = (max(2, int(n*scale/2)*2) for n in (info['w'], info['h']))
     left = {'left-fit': x, 'right-fit': x+w-ew, 'center-fit': x+(w-ew)//2}[overlay['placement']]
     top = y+(h-eh)//2
     if scale > fit:
+        left = max(0, min(left, canvas[0]-ew))
         top = min(top, round(canvas[1]*.99-eh*bottom_edge))
         top = max(top, round(canvas[1]*.01-eh*top_edge))
     return left, top, ew, eh
@@ -177,7 +178,8 @@ def make_plan(args):
             'source_at': at, 'source_kind': 'session' if args.session else 'file',
             'effect_audio': 'omitted', 'historical_web_playback': False}
     magnify = number(getattr(args, 'effect_scale', 1), minimum=1, maximum=3)
-    if magnify > 1:
+    # 人工指定的区域是边界，不再放大越过它。
+    if magnify > 1 and not args.region:
         plan['overlay'].update(scale=magnify, visible=list(visible_rows(asset, info)))
     if binding and 'results' not in binding:
         plan['event_binding'] = binding
@@ -235,6 +237,11 @@ def validate_plan(plan):
     if overlay['placement'] not in ('center-fit', 'left-fit', 'right-fit'):
         raise ValueError('特效放置方式无效')
     region(','.join(str(n) for n in overlay['region']), plan['canvas'])
+    if 'scale' in overlay:
+        number(overlay['scale'], minimum=1, maximum=3)
+        top, bottom = (number(n, maximum=1) for n in overlay['visible'])
+        if bottom-top < .01:
+            raise ValueError('特效可见范围无效')
     at = number(overlay['at'])
     effect_length = number(overlay['duration'], minimum=.01)
     if at + effect_length > duration + .001:
@@ -472,7 +479,7 @@ def configure_parser(commands):
         item.add_argument('--placement', choices=('center-fit', 'left-fit', 'right-fit'), default='center-fit')
         item.add_argument('--region')
         item.add_argument('--effect-scale', type=float, default=1.3,
-                          help='相对等比放入区域的放大倍数，默认1.3；可见内容不会出画面')
+                          help='相对等比放入画面的放大倍数，默认1.3；指定--region时不放大')
         item.add_argument('--trim-borders', action='store_true', help='场次模式裁去归档补上的标准比例黑边')
 
 

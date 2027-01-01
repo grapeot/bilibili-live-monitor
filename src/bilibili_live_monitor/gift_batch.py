@@ -79,6 +79,44 @@ def schedule(entries, *, queue, gap=0):
     return merge_windows(result, gap)
 
 
+def arrange(windows, fits, *, queue, gap):
+    """排期并剔除放不下的顺延动画；返回(场景分组, {事件ID: 原因})，不让一件礼物拖垮整批。"""
+    kept, dropped = list(windows), {}
+    while True:
+        groups, victim = schedule(kept, queue=queue, gap=gap), None
+        for group in groups:
+            delayed = [e for e in sorted(group['events'], key=lambda e: e['at']+e['delay']) if e['delay'] > 0]
+            for event in delayed:
+                reason = ('排队后场景超过600秒；可用--min-value减少礼物，或改用--overlap simultaneous'
+                          if event['end']-group['start'] > 600 else fits(event['start'], event['end']))
+                if reason:
+                    victim = event['event_id'], reason
+                    break
+            if victim is None and delayed and group['end']-group['start'] > 600:
+                # 越界的是未顺延的事件，由更早的顺延动画把场景连长；去掉最后一件顺延的来断开。
+                victim = delayed[-1]['event_id'], '排队后场景超过600秒'
+            if victim:
+                break
+        if victim is None:
+            return groups, dropped
+        dropped[victim[0]] = f'排队顺延后无法完整播放：{victim[1]}'
+        kept = [e for e in kept if e['event_id'] != victim[0]]
+
+
+def expand_blind(session, chosen, include_tail):
+    """同一盲盒批次共用一次开盒画面；指定其中任一结果即代表整批。"""
+    from .gift_blind import bind_event
+    result = dict(chosen)
+    for ident, value in chosen.items():
+        try:
+            members = bind_event(session, ident, include_recorded_tail=include_tail)['event_ids']
+        except (FileNotFoundError, KeyError, ValueError):
+            continue  # 非盲盒，或该批本来就无法重建；只处理被指定的这一条。
+        for member in members:
+            result.setdefault(member, value)
+    return result
+
+
 def burned_windows(values):
     result = {}
     for ident, text in overrides(values).items():
@@ -107,12 +145,16 @@ def make_batch(args):
     enumerated = scope['events']
     regions, aspects = overrides(args.event_region), overrides(args.event_aspect)
     burned = burned_windows(getattr(args, 'burned_in', []))
-    exclude = set(getattr(args, 'exclude_event', []) or [])
-    if (regions.keys() | aspects.keys() | burned.keys() | exclude) - {e['event_id'] for e in enumerated}:
+    exclude = dict.fromkeys(getattr(args, 'exclude_event', []) or [])
+    if (regions.keys() | aspects.keys() | burned.keys() | exclude.keys()) - {e['event_id'] for e in enumerated}:
         raise ValueError('覆盖参数引用了不属于所选场次的事件')
+    if burned.keys() & exclude.keys():
+        raise ValueError('同一事件不能既登记原片已带特效又排除')
     canvas = dimensions(args.canvas)
     before, after = number(args.before), number(args.after)
     minimum = getattr(args, 'min_value', None)
+    if minimum is None:
+        burned, exclude = (expand_blind(session, chosen, include_tail) for chosen in (burned, exclude))
     queue = getattr(args, 'overlap', 'simultaneous') == 'queue'
     prepared_dirs = [str(Path(p).resolve()) for p in getattr(args, 'prepared', []) or []]
     prepared, trim = prepared_sources(prepared_dirs), getattr(args, 'trim_borders', False)
@@ -142,12 +184,16 @@ def make_batch(args):
                 previous_id, previous_fingerprint = seen[identity]
                 if fingerprint != previous_fingerprint:
                     raise ValueError('相同事件身份的内容冲突，不能自动去重')
+                if event['event_id'] in burned and previous_id not in burned:
+                    raise ValueError(f'--burned-in指定了重复投递；请改用首条事件ID {previous_id}')
                 item.update(status='duplicate', duplicate_of=previous_id)
                 continue
             seen[identity] = event['event_id'], fingerprint
             value = listed_value(gift)
             item['value_yuan'] = value
             if minimum is not None and value is not None and value < minimum:
+                if event['event_id'] in burned:
+                    raise ValueError(f'--burned-in事件低于--min-value：{event["event_id"]}')
                 item['status'] = 'below_min_value'
                 continue
             if event['event_id'] in exclude:
@@ -211,7 +257,22 @@ def make_batch(args):
             except (FileNotFoundError, ValueError, KeyError) as error:
                 item.update(status='uncovered', reason=str(error))
     scenes = []
-    for group in schedule(windows, queue=queue, gap=args.gap):
+    manifest_rows = json.loads((session/'offline/manifest.json').read_text())['rows']
+
+    def fits(start, end):
+        try:
+            select_rows(manifest_rows, origin+start, origin+end)
+        except ValueError as error:
+            return str(error)
+        return None if origin+end <= scope['recorded_tail']['recorded_end']+1e-6 else '超出本场录像末尾'
+    groups, dropped = arrange(windows, fits, queue=queue, gap=args.gap)
+    for window in windows:
+        if window['event_id'] in dropped:
+            for item in entries:
+                if item['event_id'] in window['event_ids'] and item['status'] == 'planned':
+                    item.update(status='uncovered', reason=dropped[window['event_id']])
+    windows = [w for w in windows if w['event_id'] not in dropped]
+    for group in groups:
         length = number(group['end']-group['start'], minimum=.01)
         aspect_values = {e['aspect'] for e in group['events'] if e['aspect'] is not None}
         if len(aspect_values) > 1:
@@ -236,7 +297,8 @@ def make_batch(args):
                  'source_kind': 'session', 'overlays': effects,
                  'source_start': group['start'], 'source_end': group['end']}
         scene.pop('delay', None)
-        scene['burned_in'] = [e['event_id'] for e in group['events'] if e.get('burned_in')]
+        scene['burned_in'] = [{'event_id': e['event_id'], 'start': e['start']-group['start'],
+                               'end': e['end']-group['start']} for e in group['events'] if e.get('burned_in')]
         if not getattr(args, 'no_pk', True):
             scene['pk_layers'] = scene_layers(database, config['room_id'], start_utc, length, profile)
         scenes.append(scene)
@@ -327,7 +389,10 @@ def validate_batch(plan):
         if (not isinstance(scene.get('overlays'), list) or len(scene['overlays']) > 256
                 or not (scene['overlays'] or burned)):
             raise ValueError('每个批次场景须包含1至256个特效，或登记原片已带的特效')
-        actual_burned.extend(burned)
+        for window in burned:
+            if not -.00001 <= window['start'] < window['end'] <= scene['duration']+.00001:
+                raise ValueError('原片已带特效的时段超出所在场景')
+            actual_burned.append(window['event_id'])
         gift_render.validate_scene(scene)
         last_end = float('-inf')
         for effect in scene['overlays']:
@@ -349,6 +414,9 @@ def validate_batch(plan):
             if queued:
                 if effect['overlay']['at'] < last_end-.00001:
                     raise ValueError('排队播放的特效时间重叠')
+                left, right = effect['overlay']['at'], effect['overlay']['at']+effect['overlay']['duration']
+                if any(left < w['end']-.00001 and w['start'] < right-.00001 for w in burned):
+                    raise ValueError('叠加特效与原片已带特效的时段重叠')
                 last_end = effect['overlay']['at']+effect['overlay']['duration']
             gift_render.validate_plan({**scene, **effect})
     if len(expected) != len(set(expected)) or sorted(actual) != sorted(expected):
