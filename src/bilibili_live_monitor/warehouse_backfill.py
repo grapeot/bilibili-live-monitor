@@ -30,6 +30,7 @@ except ImportError:  # pragma: no cover - 环境未装 orjson 时退回标准库
     json_loads = json.loads
 
 from .activity_summary import gift_observations, summarize_gifters
+from .danmaku import is_danmu_msg_command, is_mirror_danmaku_info
 from .gift_identity_overrides import OVERRIDE_FILE, apply_gift_identity_overrides
 from .gift_value import gift_text, value_fields
 from .interactive_gifts import COMMAND as INTERACTIVE_GIFT_COMMAND
@@ -404,10 +405,13 @@ def _danmaku_evidence(source):
         if not isinstance(entry, (list, tuple)) or len(entry) < 3:
             continue
         received_utc, cmd, payload = entry[0], entry[1], entry[2]
-        if not str(cmd or '').startswith('DANMU_MSG') or not isinstance(payload, dict):
+        if not isinstance(payload, dict):
+            continue
+        effective_cmd = cmd or payload.get('cmd')
+        if not is_danmu_msg_command(effective_cmd):
             continue
         info = payload.get('info')
-        if not isinstance(info, list) or len(info) < 3 or not isinstance(info[0], list):
+        if not isinstance(info, list) or len(info) < 3 or not isinstance(info[0], list) or is_mirror_danmaku_info(info):
             continue
         is_mystery = _is_mystery_danmaku_info(info)
         crc = str(info[0][7]).lower() if len(info[0]) > 7 and info[0][7] else ''
@@ -646,7 +650,7 @@ class _SummaryInput:
         raw_filter = " AND (command IS NULL OR command='' OR command IN (" + ','.join(
             "'" + cmd + "'" for cmd in _GIFT_RAW_COMMANDS) + ')'
         if self.linked and not self.window:
-            raw_filter += " OR substr(command,1,9)='DANMU_MSG'"
+            raw_filter += " OR command='DANMU_MSG' OR command LIKE 'DANMU_MSG:%'"
         # 非礼物只给礼物提供 UID/昵称回退；仅待消解弹幕需要原文做 CRC32 匹配。
         # 用 -> 保留 JSON 布尔/数字/字符串类型（json_extract 会将布尔变成数字）。
         use_full = "kind='gift'"

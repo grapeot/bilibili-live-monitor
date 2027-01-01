@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import async_playwright
 
-from .danmaku import chat_message, entry_message, gift_message, like_message
+from .danmaku import chat_message, entry_message, gift_message, is_danmu_msg_command, like_message
 from .gift_protocol import gift_items
 
 INTRO = '这里是古风唱歌直播间，点亮粉丝灯牌就可以免费点歌，想听什么可以告诉主播～'
@@ -147,7 +147,7 @@ def observations(packet, received):
     if command in ('INTERACT_WORD', 'INTERACT_WORD_V2'):
         item = entry_message(packet, received_utc=received)
         return [item] if item else []
-    if str(command).startswith('DANMU_MSG'):
+    if is_danmu_msg_command(command):
         item = chat_message(packet['info'])
         return [item] if item else []
     if command == 'LIKE_INFO_V3_CLICK':
