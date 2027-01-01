@@ -1022,7 +1022,7 @@ def _scan_single_source(
                 # 游标升级：对已扫描区间的 DANMU_MSG 增量补扫新版扩展 u15 实名头像观测
                 rescan_cur = src.execute(
                     "SELECT room_id, received_utc, command, data FROM raw_events "
-                    "WHERE id <= ? AND command LIKE 'DANMU_MSG%' ORDER BY id",
+                    "WHERE id <= ? AND (command = 'DANMU_MSG' OR command LIKE 'DANMU_MSG:%') ORDER BY id",
                     (last_raw_id,),
                 )
                 while r_rows := rescan_cur.fetchmany(5000):
@@ -1046,7 +1046,8 @@ def _scan_single_source(
                 placeholders = ','.join('?' for _ in _IDENTITY_COMMANDS)
                 sql = (
                     f'SELECT id, room_id, received_utc, command, data FROM raw_events '
-                    f'WHERE id > ? AND id <= ? AND (command IN ({placeholders}) OR command LIKE \'DANMU_MSG%\') '
+                    f"WHERE id > ? AND id <= ? AND (command IN ({placeholders}) "
+                    f"OR command = 'DANMU_MSG' OR command LIKE 'DANMU_MSG:%') "
                     f'ORDER BY id'
                 )
                 cursor = src.execute(sql, (last_raw_id, max_raw_id, *_IDENTITY_COMMANDS))

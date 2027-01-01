@@ -1,6 +1,7 @@
 """解码播放器已有WebSocket中的弹幕，不另建连接或使用付费接口。"""
 import hashlib
 import json
+import re
 import struct
 import time
 import uuid
@@ -28,7 +29,53 @@ def guard_level(value):
     return value if type(value) is int and value in (0, 1, 2, 3) else None
 
 
+_MIRROR_EXTRA_RE = re.compile(r'"is_mirror"\s*:\s*(?:true|1)\b')
+
+
+def _is_true_flag(value) -> bool:
+    return value is True or (type(value) is int and value == 1)
+
+
+def is_danmu_msg_command(command) -> bool:
+    """只匹配本房弹幕命令（DANMU_MSG 或 DANMU_MSG:...），排除跨房镜像 DANMU_MSG_MIRROR。"""
+    cmd = str(command or '')
+    return cmd == 'DANMU_MSG' or cmd.startswith('DANMU_MSG:')
+
+
+def is_mirror_danmaku_info(info) -> bool:
+    """检测弹幕 info[0][15] 中显式标记的跨房镜像弹幕（is_mirror=true/1）。"""
+    if not isinstance(info, list) or not info or not isinstance(info[0], list) or len(info[0]) <= 15:
+        return False
+    raw_meta = info[0][15]
+    meta = None
+    if isinstance(raw_meta, dict):
+        meta = raw_meta
+    elif isinstance(raw_meta, str) and 'is_mirror' in raw_meta:
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            return False
+    if not isinstance(meta, dict):
+        return False
+    if _is_true_flag(meta.get('is_mirror')):
+        return True
+    extra = meta.get('extra')
+    if isinstance(extra, dict):
+        return _is_true_flag(extra.get('is_mirror'))
+    if isinstance(extra, str) and '"is_mirror"' in extra and _MIRROR_EXTRA_RE.search(extra):
+        try:
+            extra_dict = json.loads(extra)
+            return isinstance(extra_dict, dict) and _is_true_flag(extra_dict.get('is_mirror'))
+        except Exception:
+            return False
+    return False
+
+
 def chat_message(info):
+    if is_mirror_danmaku_info(info):
+        return None
     text = info[1]
     if not isinstance(text, str) or not text.strip():
         return None
@@ -255,7 +302,7 @@ def messages(frame, *, include_raw=False):
                 if command in ('SEND_GIFT', 'GUARD_BUY', 'SUPER_CHAT_MESSAGE'):
                     result.append(gift_message(packet))
                     continue
-                if not str(command).startswith('DANMU_MSG'):
+                if not is_danmu_msg_command(command):
                     continue
                 message = chat_message(packet['info'])
                 if message:

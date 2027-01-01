@@ -13,6 +13,7 @@ from typing import Any
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from google.protobuf.message import DecodeError
 
+from .danmaku import is_danmu_msg_command, is_mirror_danmaku_info
 from .gift_value import gift_value
 from .time_utils import epoch
 
@@ -498,9 +499,10 @@ def extract_raw_identities(command: str, packet: dict[str, Any]) -> tuple[list[t
                         out.append((uid, uname, u_face, u_wealth))
             return out, None
 
-        if cmd.startswith('DANMU_MSG'):
+        if is_danmu_msg_command(cmd):
             info = packet.get('info')
-            if isinstance(info, list) and len(info) > 2 and isinstance(info[2], list) and len(info[2]) >= 2:
+            if (isinstance(info, list) and len(info) > 2 and isinstance(info[2], list) and len(info[2]) >= 2
+                    and not is_mirror_danmaku_info(info)):
                 u15_user = _extract_danmaku_u15_user(info)
                 u_uid, u_name, u_face, u_wealth, mystery = _extract_uinfo_dict(u15_user)
                 if not mystery:
@@ -1009,9 +1011,9 @@ def extract_raw_gift_clues(
                 _record_room_badge(u_uid, m['medal_ruid'], eff_gl, m['medal_level'])
                 _record_worn_badge(u_uid, m['medal_ruid'], m['medal_guard'], m['medal_level'])
 
-        elif session_bounds and cmd.startswith('DANMU_MSG'):
+        elif session_bounds and is_danmu_msg_command(cmd):
             info = packet.get('info')
-            if not isinstance(info, list) or len(info) < 3:
+            if not isinstance(info, list) or len(info) < 3 or is_mirror_danmaku_info(info):
                 continue
             user_arr = info[2] if isinstance(info[2], list) else []
             u15_user = _extract_danmaku_u15_user(info)
@@ -1840,9 +1842,10 @@ def extract_session_events(
                 'source_ref': f'raw:{raw_id}',
             })
 
-        elif cmd.startswith('DANMU_MSG'):
+        elif is_danmu_msg_command(cmd):
             info = packet.get('info')
-            if not isinstance(info, list) or len(info) < 3 or not isinstance(info[0], list) or len(info[0]) < 5:
+            if (not isinstance(info, list) or len(info) < 3 or not isinstance(info[0], list) or len(info[0]) < 5
+                    or is_mirror_danmaku_info(info)):
                 continue
             text = info[1]
             if not isinstance(text, str) or not text.strip():

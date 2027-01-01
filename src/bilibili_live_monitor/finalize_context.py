@@ -10,6 +10,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from .danmaku import is_danmu_msg_command, is_mirror_danmaku_info
 from .time_utils import epoch
 from .warehouse_protocol import (
     _HEX8_RE,
@@ -92,9 +93,10 @@ def _extract_danmu_clues(source: dict[str, Any]) -> tuple[_ReadonlyIdentityPool,
         for uid, uname, face_sha1, _ in identities:
             pool.add(uid, uname, face_sha1)
 
-        if cmd.startswith('DANMU_MSG'):
+        if is_danmu_msg_command(cmd):
             info = packet.get('info')
-            if not isinstance(info, list) or len(info) < 3 or not isinstance(info[0], list) or len(info[0]) < 5:
+            if (not isinstance(info, list) or len(info) < 3 or not isinstance(info[0], list) or len(info[0]) < 5
+                    or is_mirror_danmaku_info(info)):
                 continue
             u15_user = _extract_danmaku_u15_user(info)
             u_uid, u_name, u_face, _, u_mys = _extract_uinfo_dict(u15_user)
