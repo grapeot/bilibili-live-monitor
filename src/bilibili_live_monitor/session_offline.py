@@ -11,6 +11,114 @@ from . import offline_asr
 from .live_share import atomic_json, epoch, iso
 
 NAME = re.compile(r'^[a-f0-9]+-(\d{8}T\d{6}Z)-([a-f0-9]+)-(\d{5})\.(?:mkv|mka|wav|opus)$')
+MAX_HEADER_ONLY_OGG_OPUS_BYTES = 65536
+
+
+def _build_ogg_crc_table():
+    table = []
+    for index in range(256):
+        crc = index << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if (crc & 0x80000000) else (crc << 1) & 0xFFFFFFFF
+        table.append(crc)
+    return tuple(table)
+
+
+_OGG_CRC_TABLE = _build_ogg_crc_table()
+
+
+def _ogg_crc32(page_bytes):
+    crc = 0
+    for byte in page_bytes:
+        crc = ((crc << 8) ^ _OGG_CRC_TABLE[((crc >> 24) ^ byte) & 0xFF]) & 0xFFFFFFFF
+    return crc
+
+
+def _is_header_only_ogg_opus(path):
+    """按 RFC 3533 / RFC 7845 严格校验：仅含完整 OpusHead（及可选 OpusTags）页、零音频包、零尾随字节。"""
+    if path.suffix.lower() != '.opus':
+        return False
+    try:
+        if not path.is_file():
+            return False
+        with path.open('rb') as handle:
+            data = handle.read(MAX_HEADER_ONLY_OGG_OPUS_BYTES + 1)
+    except OSError:
+        return False
+    if not data or len(data) > MAX_HEADER_ONLY_OGG_OPUS_BYTES:
+        return False
+    pos = 0
+    page_index = 0
+    serial = None
+    packets = []
+    current = bytearray()
+    in_packet = False
+    while pos < len(data):
+        if pos + 27 > len(data) or data[pos:pos + 4] != b'OggS' or data[pos + 4] != 0:
+            return False
+        hdr_type = data[pos + 5]
+        if hdr_type & ~0x07:
+            return False
+        if page_index == 0:
+            if not (hdr_type & 0x02) or (hdr_type & 0x01):
+                return False
+        elif hdr_type & 0x02:
+            return False
+        if bool(hdr_type & 0x01) != in_packet:
+            return False
+        granule = int.from_bytes(data[pos + 6:pos + 14], 'little', signed=True)
+        page_serial = data[pos + 14:pos + 18]
+        if serial is None:
+            serial = page_serial
+        elif page_serial != serial:
+            return False
+        if int.from_bytes(data[pos + 18:pos + 22], 'little') != page_index:
+            return False
+        expected_crc = int.from_bytes(data[pos + 22:pos + 26], 'little')
+        nseg = data[pos + 26]
+        body_start = pos + 27 + nseg
+        if nseg == 0 or body_start > len(data):
+            return False
+        lacing = data[pos + 27:body_start]
+        end = body_start + sum(lacing)
+        if end > len(data):
+            return False
+        crc_input = data[pos:pos + 22] + b'\x00\x00\x00\x00' + data[pos + 26:end]
+        if _ogg_crc32(crc_input) != expected_crc:
+            return False
+        cursor = body_start
+        finished_on_page = False
+        for seg in lacing:
+            current.extend(data[cursor:cursor + seg])
+            cursor += seg
+            if seg < 255:
+                packets.append(bytes(current))
+                current.clear()
+                in_packet = False
+                finished_on_page = True
+                if len(packets) > 2:
+                    return False
+            else:
+                in_packet = True
+        if finished_on_page:
+            if granule != 0:
+                return False
+        elif granule not in (0, -1):
+            return False
+        if page_index == 0 and (in_packet or len(packets) != 1):
+            return False
+        if (hdr_type & 0x04) and end != len(data):
+            return False
+        pos = end
+        page_index += 1
+    if in_packet or not packets or len(packets) > 2:
+        return False
+    if (len(packets[0]) < 19 or not packets[0].startswith(b'OpusHead')
+            or (packets[0][8] >> 4) != 0 or packets[0][9] < 1):
+        return False
+    if len(packets) == 2 and (len(packets[1]) < 16 or not packets[1].startswith(b'OpusTags')):
+        return False
+    return True
 
 
 class NoMediaError(ValueError):
@@ -18,22 +126,34 @@ class NoMediaError(ValueError):
 
 
 def exclude_empty(manifest, config):
-    """只排除已稳定的零字节源；保留原文件、身份及估计缺口，不压缩时间轴。"""
+    """只排除已稳定的零字节源或仅含头页无音频包的 Ogg/Opus 空容器；保留原文件、身份及估计缺口，不压缩时间轴。"""
     rows = manifest['rows']
     excluded = manifest.setdefault('excluded_empty_sources', [])
     for old in excluded:
         offline_asr._verify_identity(old)
     for row in list(rows):
-        if row.get('size') != 0:
+        size = row.get('size')
+        if size == 0 and type(size) is int:
+            offline_asr._verify_identity(row)
+            reason = 'verified_zero_byte_no_media'
+            unstable_message = '零字节素材尚未稳定'
+        elif (type(size) is int and 0 < size <= MAX_HEADER_ONLY_OGG_OPUS_BYTES
+              and row.get('sealed') == 'probe_failed' and isinstance(row.get('path'), str)
+              and Path(row['path']).suffix.lower() == '.opus'):
+            offline_asr._verify_identity(row)
+            if not _is_header_only_ogg_opus(Path(row['path'])):
+                continue
+            reason = 'verified_header_only_ogg_opus_no_media'
+            unstable_message = '空容器素材尚未稳定'
+        else:
             continue
-        offline_asr._verify_identity(row)
         if time.time() - Path(row['path']).stat().st_mtime < config.get('seal_seconds', 300):
-            raise RuntimeError('零字节素材尚未稳定')
+            raise RuntimeError(unstable_message)
         if any((Path(config['workspace']) / name / 'plan.json').exists()
                for name in ('finalize', 'talk_finalize')):
             raise ValueError('终审已冻结，不能变更媒体清单')
         gap_start = min(manifest['cutoff'], row['wall_start'])
-        excluded.append({**row, 'reason': 'verified_zero_byte_no_media',
+        excluded.append({**row, 'reason': reason,
                          'gap_start_utc': iso(gap_start),
                          'gap_end_utc': iso(max(gap_start, min(manifest['cutoff'],
                              row['wall_start'] + config['recording_segment_seconds'],
@@ -140,7 +260,9 @@ def run_offline(config, state):
     exclude_empty(manifest, config)
     atomic_json(manifest_path, manifest)
     if not rows:
-        raise NoMediaError('本场只有零字节录制文件，没有可恢复媒体')
+        if all(r.get('reason') == 'verified_zero_byte_no_media' for r in manifest.get('excluded_empty_sources', [])):
+            raise NoMediaError('本场只有零字节录制文件，没有可恢复媒体')
+        raise NoMediaError('本场只有无音频空录制文件，没有可恢复媒体')
     unavailable = sum(row.get('sealed') != 'sealed_readable' for row in rows)
     if unavailable:
         raise RuntimeError(f'{unavailable}个本场文件尚不可读取，保留清单并重试，不将部分稿当作全场完成')
