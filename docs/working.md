@@ -1,5 +1,13 @@
 # 工作记录
 
+## 礼物批次支持排队、放大、价值下限与多人PK
+
+- `batch-plan` 新增 `--min-value`、`--overlap queue|simultaneous`、`--effect-scale`、`--burned-in`、`--exclude-event`、`--prepared`、`--trim-borders`、`--pk-profile`、`--no-pk`。排队和放大30%改为默认；旧行为用 `--overlap simultaneous --effect-scale 1`。
+- 场景含PK而没有给样式档案时拒绝，不再退回基础条或漏画。双人比分条在特效之上，4至9人宫格在特效之下，均与底片一次合成（`pk_layers.py`）。
+- 主播端已渲染进直播流的动画登记为原片取段，覆盖清单记 `shown_in_source`，不叠加第二遍。
+- `prepare --parameters final` 支持片内切换画幅后的部分；前序分片带空占位轨道时不再误拒。大航海的 `ship_effect_id` 为0时改用 `room_gift_effect_id`。
+- 新增 `test_gift_queue.py`、`test_pk_layers.py`。已用四场真实录像渲染并抽帧核对PK界面、图层、裁边与动画起止，证据留在私有目录。
+
 ## 页面回填不再把正常跳过算成失败
 
 - 已发布场次先看阶段再取锁：直播中或收尾中的场次由 runner 持锁，记 `skipped_not_completed`，不再记 `skipped_locked`。取锁后仍重新核对阶段。

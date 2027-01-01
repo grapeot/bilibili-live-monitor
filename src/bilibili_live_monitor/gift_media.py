@@ -1,6 +1,7 @@
 """离线礼物切片的只读来源定位、时间映射和画幅检查。"""
 import json
 import math
+import re
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from .archive_media import archive_receipt, archived_input, file_stat, receipt_path
 from .gift_assets import sha_file, write_json
 from .media_codec import CAPTURE, inspect_video, prepare_copy
+from .media_codec import _copy_with_header as copy_with_header
 from .media_container import expanded_matroska
 from .trailer import require_coverage, run
 
@@ -64,7 +66,7 @@ def inspect_clip(path, start, duration, *, display_aspect=None, receipt=None):
     if start < 0 or start + duration > total + .06:
         raise ValueError('请求区间超出底层素材，不能静默截短动画')
     if CAPTURE.fullmatch(path.name):
-        report = inspect_video(path)
+        report = inspect_video(path, allow_empty_tracks=True)
         if report['status'] != 'unchanged':
             raise ValueError('原片参数需要恢复或片内切换；先显式准备独立可读副本再渲染')
     correction = aspect(display_aspect)
@@ -112,6 +114,45 @@ def inspect_clip(path, start, duration, *, display_aspect=None, receipt=None):
             'aspect_corrected': correction is not None}
 
 
+def trimmed_region(path, start, duration, size):
+    """混合画幅归档会把5:4或16:9居中补进更大画布；仅在黑边与标准比例精确吻合时裁去。"""
+    width, height = size
+    boxes = []
+    for index in range(5):
+        at = start + duration * (index + .5) / 5
+        log = run(['ffmpeg', '-nostdin', '-v', 'info', '-ss', f'{at:.3f}', '-i', str(path), '-frames:v', '3',
+                   '-an', '-vf', 'cropdetect=limit=20:round=2:reset=1:skip=0', '-f', 'null', '-']).stderr
+        boxes += [tuple(int(n) for n in m) for m in re.findall(r'crop=(\d+):(\d+):(\d+):(\d+)', log)]
+    if not boxes:
+        return None
+    left, top = min(b[2] for b in boxes), min(b[3] for b in boxes)
+    right, bottom = max(b[2] + b[0] for b in boxes), max(b[3] + b[1] for b in boxes)
+    for ratio in (Fraction(5, 4), Fraction(16, 9)):
+        w, h = min(width, round(height * ratio / 2) * 2), min(height, round(width / ratio / 2) * 2)
+        x, y = (width - w) // 2, (height - h) // 2
+        slack = 8
+        if ((w, h) != (width, height) and left >= x - 2 and top >= y - 2 and right <= x + w + 2
+                and bottom <= y + h + 2 and (w == width or (left <= x + slack and right >= x + w - slack))
+                and (h == height or (top <= y + slack and bottom >= y + h - slack))):
+            return [x, y, w, h]
+    return None
+
+
+def prepared_sources(directories):
+    """prepare产物到原片的映射；原片必须仍与准备时一致。"""
+    result = {}
+    for directory in directories or []:
+        root = Path(directory).resolve(strict=True)
+        report = json.loads((root / 'preparation.json').read_text())
+        source, target = str(Path(report['source']).resolve()), root / 'prepared.mkv'
+        if source in result:
+            raise ValueError('同一原片有多份解码准备副本')
+        if file_stat(source) != report['source_stat'] or sha_file(target) != report['sha256']:
+            raise ValueError('解码准备副本与原片不符')
+        result[source] = str(target)
+    return result
+
+
 def select_rows(rows, start, end):
     """每个墙钟区间必须恰好对应一个来源；重叠及缺口均不猜测。"""
     relevant = sorted([r for r in rows if r['wall_start'] < end and
@@ -133,7 +174,8 @@ def session_config(session):
     return root, json.loads((root / 'config.json').read_text())
 
 
-def source_clips(*, base=None, session=None, at, before, duration, display_aspect=None):
+def source_clips(*, base=None, session=None, at, before, duration, display_aspect=None,
+                 prepared=None, trim_borders=False):
     if base is not None:
         path = Path(base).resolve(strict=True)
         saved = None
@@ -153,18 +195,22 @@ def source_clips(*, base=None, session=None, at, before, duration, display_aspec
         if source.is_file():
             if file_stat(source) != {key: row[key] for key in ('size', 'mtime_ns')}:
                 raise ValueError('原始录像与冻结清单不符')
-            media = source
+            media = Path((prepared or {}).get(str(source), source))
         else:
             media, saved = archived_input(row), archive_receipt(source)
         clip = inspect_clip(media, offset, length, display_aspect=display_aspect, receipt=saved)
         if saved:
             clip['archive_receipt'] = {'path': str(receipt_path(source)),
                                        'stat': file_stat(receipt_path(source))}
+        region = trimmed_region(media, offset, length, clip['decoded_size']) if trim_borders else None
+        if region:
+            pixel = Fraction(clip['display_aspect']) * clip['decoded_size'][1] / clip['decoded_size'][0]
+            clip.update(crop=region, display_aspect=str(Fraction(region[2], region[3]) * pixel))
         clips.append(clip)
     return clips
 
 
-def prepare_base(source, output):
+def prepare_base(source, output, *, parameters='initial'):
     """只将可信参数头装入显式输出副本；不改生产缓存，不冒称整片已验证。"""
     source = Path(source).resolve(strict=True)
     output = Path(output).resolve()
@@ -173,11 +219,19 @@ def prepare_base(source, output):
     before = file_stat(source)
     output.mkdir(parents=True, exist_ok=False)
     target = output / ('prepared' + source.suffix)
-    report = prepare_copy(source, target)
+    report = prepare_copy(source, target, allow_empty_tracks=True)
+    if parameters == 'final':
+        # 片内切换时，同一文件头只能让其中一段可解；显式选择切换后的参数，供PK等后半段使用。
+        if report['status'] != 'mixed_parameters':
+            raise ValueError('仅片内切换参数的分片可选择final')
+        switched = output / 'switched.mkv'
+        copy_with_header(target, switched, {'header_avcc': report['initial_avcc'],
+                                            'initial_avcc': report['final_avcc']})
+        switched.replace(target)
     patch = report['status'] in ('repairable', 'mixed_parameters') and report['initial_avcc'] != report['header_avcc']
     if file_stat(source) != before:
         raise ValueError('准备期间原始录像发生变化')
-    result = {'prepared': str(target), 'source': str(source), 'source_stat': before,
+    result = {'prepared': str(target), 'selected_parameters': parameters, 'source': str(source), 'source_stat': before,
               'parameters': report, 'header_patched': patch, 'sha256': sha_file(target),
               'full_file_decode_verified': False,
               'next_step': '用prepared文件及目标相对秒数生成plan；仍须检查目标区间的稳定画幅与覆盖'}

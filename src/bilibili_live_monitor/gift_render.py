@@ -56,6 +56,34 @@ def region(value, canvas):
     return rect
 
 
+def visible_rows(asset, info):
+    """动画不透明内容占画布高度的范围；放大时只保证可见部分不出画面。"""
+    x, y, w, h = info['aFrame']
+    data = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', asset['media']['path'], '-map', '0:v:0',
+                           '-vf', f'format=rgb24,crop={w}:{h}:{x}:{y},scale=90:160:flags=area,format=gray',
+                           '-f', 'rawvideo', '-'], capture_output=True, check=True).stdout
+    size = 90*160
+    peak = bytes(max(column) for column in zip(*(data[n:n+size] for n in range(0, len(data)-size+1, size*3))))
+    rows = [n//90 for n, value in enumerate(peak) if value > 24]
+    return (min(rows)/160, (max(rows)+1)/160) if rows else (0., 1.)
+
+
+def effect_rect(overlay, info, canvas):
+    """等比放入区域后按倍数放大；可见内容始终留在画布内。"""
+    x, y, w, h = overlay['region']
+    fit = min(w/info['w'], h/info['h'])
+    top_edge, bottom_edge = overlay.get('visible', (0., 1.))
+    limit = canvas[1]*.98/((bottom_edge-top_edge)*info['h'])
+    scale = max(fit, min(fit*overlay.get('scale', 1), limit)) if overlay.get('scale', 1) > 1 else fit
+    ew, eh = (max(2, int(n*scale/2)*2) for n in (info['w'], info['h']))
+    left = {'left-fit': x, 'right-fit': x+w-ew, 'center-fit': x+(w-ew)//2}[overlay['placement']]
+    top = y+(h-eh)//2
+    if scale > fit:
+        top = min(top, round(canvas[1]*.99-eh*bottom_edge))
+        top = max(top, round(canvas[1]*.01-eh*top_edge))
+    return left, top, ew, eh
+
+
 def make_plan(args):
     binding = None
     at, room, gift_id, count = (args.at, getattr(args, 'room', None),
@@ -131,7 +159,9 @@ def make_plan(args):
         if absolute_time(at)-before+duration > tail_scope['recorded_end']+1e-6:
             raise ValueError('完整动画及前后文超出同一连续录制尾段，不能跨场取片或截短')
     clips = source_clips(base=args.base, session=args.session, at=at, before=before,
-                         duration=duration, display_aspect=args.base_display_aspect)
+                         duration=duration, display_aspect=args.base_display_aspect,
+                         prepared=getattr(args, 'prepared', None),
+                         trim_borders=getattr(args, 'trim_borders', False))
     canvas = dimensions(args.canvas)
     if canvas is None:
         ratio = aspect(clips[0]['display_aspect'])
@@ -146,6 +176,9 @@ def make_plan(args):
                         'placement': args.placement, 'region': region(args.region, canvas)},
             'source_at': at, 'source_kind': 'session' if args.session else 'file',
             'effect_audio': 'omitted', 'historical_web_playback': False}
+    magnify = number(getattr(args, 'effect_scale', 1), minimum=1, maximum=3)
+    if magnify > 1:
+        plan['overlay'].update(scale=magnify, visible=list(visible_rows(asset, info)))
     if binding and 'results' not in binding:
         plan['event_binding'] = binding
     if dynamic:
@@ -155,7 +188,8 @@ def make_plan(args):
     return plan
 
 
-def validate_plan(plan):
+def validate_scene(plan):
+    """底片与时间范围校验；原片已带特效的场景没有叠加项，也须通过。"""
     if plan.get('schema_version') != 1 or plan.get('fps') != 30:
         raise ValueError('不支持的渲染计划版本或帧率')
     duration = number(plan['duration'], minimum=.01)
@@ -172,6 +206,31 @@ def validate_plan(plan):
         if wall_start+duration > scope['recorded_end']+1e-6:
             raise ValueError('场景取片超出同一连续录制尾段，不能跨场取片')
     dimensions('x'.join(str(n) for n in plan['canvas']))
+    if not 1 <= len(plan['clips']) <= 100:
+        raise ValueError('底层片段数量无效')
+    for clip in plan['clips']:
+        number(clip['start'], maximum=10**9)
+        number(clip['duration'], minimum=.001)
+        aspect(clip['display_aspect'])
+        if clip.get('crop'):
+            x, y, w, h = clip['crop']
+            if min(x, y) < 0 or min(w, h) < 2 or x+w > clip['decoded_size'][0] or y+h > clip['decoded_size'][1]:
+                raise ValueError('底层裁边区域无效')
+        if file_stat(clip['path']) != clip['stat']:
+            raise ValueError('计划引用的底层素材已改变')
+        receipt = clip.get('archive_receipt')
+        if receipt and file_stat(receipt['path']) != receipt['stat']:
+            raise ValueError('计划引用的归档回执已改变')
+    if abs(sum(c['duration'] for c in plan['clips']) - duration) > .06:
+        raise ValueError('底层片段总长与计划不符')
+    for layer in plan.get('pk_layers', []):
+        from .pk_layers import check_profile
+        check_profile(layer)
+    return duration
+
+
+def validate_plan(plan):
+    duration = validate_scene(plan)
     overlay = plan['overlay']
     if overlay['placement'] not in ('center-fit', 'left-fit', 'right-fit'):
         raise ValueError('特效放置方式无效')
@@ -214,26 +273,15 @@ def validate_plan(plan):
             raise ValueError('计划昵称与事件不符')
     if abs(effect_length - info['f'] / info['fps']) > .001:
         raise ValueError('计划特效时长与素材不符')
-    if not 1 <= len(plan['clips']) <= 100:
-        raise ValueError('底层片段数量无效')
-    for clip in plan['clips']:
-        number(clip['start'], maximum=10**9)
-        number(clip['duration'], minimum=.001)
-        aspect(clip['display_aspect'])
-        if file_stat(clip['path']) != clip['stat']:
-            raise ValueError('计划引用的底层素材已改变')
-        receipt = clip.get('archive_receipt')
-        if receipt and file_stat(receipt['path']) != receipt['stat']:
-            raise ValueError('计划引用的归档回执已改变')
-    if abs(sum(c['duration'] for c in plan['clips']) - duration) > .06:
-        raise ValueError('底层片段总长与计划不符')
     return asset, info
 
 
 def render(plan, output):
     specifications = plan.get('overlays', [None])
-    if not isinstance(specifications, list) or not 1 <= len(specifications) <= 256:
-        raise ValueError('同一场景须含1至256个特效')
+    if not isinstance(specifications, list) or len(specifications) > 256 or (
+            not specifications and not plan.get('burned_in')):
+        raise ValueError('同一场景须含1至256个特效，或登记原片已带的特效')
+    validate_scene(plan)
     effects = []
     for spec in specifications:
         candidate = plan if spec is None else {**plan, **spec}
@@ -243,14 +291,19 @@ def render(plan, output):
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / 'plan.json', plan)
     width, height = plan['canvas']
-    parts = []
+    parts, picture = [], None
     for index, clip in enumerate(plan['clips']):
         ratio = Fraction(clip['display_aspect'])
         # Establish square-pixel display geometry BEFORE fitting into the output canvas.
         fit_h = min(height, width / float(ratio))
         fit_w, fit_h = max(2, int(fit_h * float(ratio) / 2) * 2), max(2, int(fit_h / 2) * 2)
-        filters = (f'scale={fit_w}:{fit_h}:flags=lanczos,setsar=1,'
+        crop = 'crop={2}:{3}:{0}:{1},'.format(*clip['crop']) if clip.get('crop') else ''
+        filters = (crop + f'scale={fit_w}:{fit_h}:flags=lanczos,setsar=1,'
                    f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30:start_time=0')
+        content = [(width-fit_w)//2, (height-fit_h)//2, fit_w, fit_h]
+        if plan.get('pk_layers') and picture not in (None, content):
+            raise ValueError('同一PK场景内画幅改变，不能用单一位置画PK界面')
+        picture = content
         part = output / f'part-{index:03d}.mkv'
         run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-ss', str(clip['start']),
              '-i', clip['path'], '-t', str(clip['duration']), '-map', '0:v:0', '-map', '0:a:0',
@@ -266,6 +319,24 @@ def render(plan, output):
          '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(base)])
     inputs, graph, intermediates = [], [], []
     previous = '[0:v]'
+    bars = []
+    source = 0  # 已加入的额外输入数；0号输入固定为底片。
+    for n, layer in enumerate(plan.get('pk_layers', [])):
+        from .pk_layers import write_bar, write_grid
+        x, y = picture[:2]
+        if layer['kind'] == 'bar':
+            path = write_bar(layer, picture, output / f'pk-{n}.mov')
+            intermediates.append(path)
+            bars.append((path, x, y))
+            continue
+        # 宫格垫在特效下方，特效可以遮住分数和昵称。
+        for path, first, last in write_grid(layer, picture, output, f'pk-{n}'):
+            source += 1
+            inputs += ['-i', str(path)]
+            intermediates.append(path)
+            graph.append(f"{previous}[{source}:v]overlay={x}:{y}:format=auto:"
+                         f"enable='between(n,{first},{last})'[k{source}]")
+            previous = f'[k{source}]'
     for i, (candidate, asset, info) in enumerate(effects):
         assets = output / 'assets'
         if len(effects) > 1:
@@ -294,25 +365,27 @@ def render(plan, output):
                 effect_input = render_rgba(effect_input, config, dynamic['username'], font,
                                            output / f'effect-{i:03d}-rgba.mov')
             intermediates.append(effect_input)
-            unpack = f'[{i+1}:v]'
+            unpack = f'[{source+i+1}:v]'
         else:
             rx, ry, rw, rh = info['rgbFrame']
             ax, ay, aw, ah = info['aFrame']
-            unpack = (f'[{i+1}:v]split=2[r{i}0][a{i}0];'
+            unpack = (f'[{source+i+1}:v]split=2[r{i}0][a{i}0];'
                       f'[r{i}0]format=rgb24,crop={rw}:{rh}:{rx}:{ry}[r{i}];'
                       f'[a{i}0]format=rgb24,crop={aw}:{ah}:{ax}:{ay},scale={rw}:{rh}:flags=bilinear,format=gray[a{i}];'
                       f'[r{i}][a{i}]alphamerge,')
         overlay = candidate['overlay']
-        x, y, w, h = overlay['region']
-        scale = min(w / info['w'], h / info['h'])
-        ew, eh = (max(2, int(n*scale/2)*2) for n in (info['w'], info['h']))
-        left = {'left-fit': x, 'right-fit': x+w-ew, 'center-fit': x+(w-ew)//2}[overlay['placement']]
-        top = y+(h-eh)//2
+        left, top, ew, eh = effect_rect(overlay, info, plan['canvas'])
         graph.append(unpack + f'scale={ew}:{eh}:flags=lanczos,setsar=1,'
                      f'setpts=PTS-STARTPTS+{overlay["at"]}/TB[g{i}];'
                      f'{previous}[g{i}]overlay={left}:{top}:eof_action=pass:repeatlast=0:format=auto[b{i}]')
         previous = f'[b{i}]'
         inputs += ['-i', str(effect_input)]
+    source += len(effects)
+    for path, x, y in bars:
+        source += 1
+        inputs += ['-i', str(path)]
+        graph.append(f'{previous}[{source}:v]overlay={x}:{y}:eof_action=repeat:format=auto[k{source}]')
+        previous = f'[k{source}]'
     graph.append(previous + f'tpad=stop_mode=clone:stop_duration=1,fps=30:start_time=0,'
                  f'trim=duration={plan["duration"]},format=yuv420p[v]')
     video = output / 'video.mp4'
@@ -320,7 +393,8 @@ def render(plan, output):
          '-filter_complex_threads', '2', '-filter_complex', ';'.join(graph), '-map', '[v]', '-map', '0:a:0',
          '-t', str(plan['duration']), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18',
          '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', str(video)])
-    preview_at = effects[0][0]['overlay']['at'] + effects[0][0]['overlay']['duration'] / 2
+    preview_at = (effects[0][0]['overlay']['at'] + effects[0][0]['overlay']['duration'] / 2 if effects
+                  else plan['duration'] / 2)
     run(['ffmpeg', '-nostdin', '-v', 'error', '-ss', str(preview_at), '-i', str(base),
          '-ss', str(preview_at), '-i', str(video), '-filter_complex',
          '[0:v]scale=640:-2[l];[1:v]scale=640:-2[r];[l][r]hstack[v]',
@@ -349,7 +423,7 @@ def verify(output):
     run(['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-i', str(output / 'video.mp4'),
          '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'])
     result = {'verified': True, 'video': str(output / 'video.mp4'), 'canvas': plan['canvas'],
-              'duration': float(info['format']['duration']), 'asset_version': plan['asset_version'],
+              'duration': float(info['format']['duration']), 'asset_version': plan.get('asset_version'),
               'source_files_unchanged': all(file_stat(c['path']) == c['stat'] for c in plan['clips']),
               'sha256': sha_file(output / 'video.mp4'), 'visual_review_required': True}
     if not result['source_files_unchanged']:
@@ -370,6 +444,8 @@ def configure_parser(commands):
     prepare = actions.add_parser('prepare', help='在新的私有目录准备原始分片解码头；不写生产目录')
     prepare.add_argument('--base', type=Path, required=True)
     prepare.add_argument('--output', type=Path, required=True)
+    prepare.add_argument('--parameters', choices=('initial', 'final'), default='initial',
+                         help='片内切换画幅时选择可解的一侧；final用于切换后的PK段')
     for action in ('plan', 'render'):
         item = actions.add_parser(action)
         inputs = item.add_mutually_exclusive_group(required=True)
@@ -395,6 +471,9 @@ def configure_parser(commands):
         item.add_argument('--canvas')
         item.add_argument('--placement', choices=('center-fit', 'left-fit', 'right-fit'), default='center-fit')
         item.add_argument('--region')
+        item.add_argument('--effect-scale', type=float, default=1.3,
+                          help='相对等比放入区域的放大倍数，默认1.3；可见内容不会出画面')
+        item.add_argument('--trim-borders', action='store_true', help='场次模式裁去归档补上的标准比例黑边')
 
 
 def main(args):
@@ -408,7 +487,7 @@ def main(args):
             else:
                 result = verify_batch(args.output)
         elif args.action == 'prepare':
-            result = prepare_base(args.base, args.output)
+            result = prepare_base(args.base, args.output, parameters=args.parameters)
         elif args.action == 'events':
             result = events(args.session)
         elif args.action == 'verify':

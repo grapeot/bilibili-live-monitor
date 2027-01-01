@@ -1,6 +1,6 @@
-# 离线 PK 条回放
+# 离线 PK 界面回放
 
-从只读 SQLite 的 `PK_INFO` 和 `PK_BATTLE_*` 原始消息生成可审计计划，再叠加到已准备的固定画幅视频。仅支持双人 PK；不会连接、修改或重启直播采集。
+从只读 SQLite 的 `PK_INFO` 和 `PK_BATTLE_*` 原始消息生成可审计计划，再叠加到已准备的固定画幅视频。`pk-bar` 命令仅支持双人 PK；礼物批次还支持4至9人宫格，见下节。不会连接、修改或重启直播采集。
 
 ```bash
 bili-live pk-bar plan --database /PRIVATE/monitor.sqlite3 --room 123456 \
@@ -12,6 +12,21 @@ bili-live pk-bar plan --database /PRIVATE/monitor.sqlite3 --room 123456 \
 bili-live pk-bar render --plan /PRIVATE/pk-plan.json --output /PRIVATE/new-render
 bili-live pk-bar verify --output /PRIVATE/new-render
 ```
+
+## 礼物批次里的 PK 图层
+
+`gift-render batch-plan --pk-profile profile.json` 自动读取每个场景内的 `PK_INFO` 并画上对应界面。档案把已认可的样式固定在一处，路径可写成相对档案所在目录：
+
+```json
+{"style_assets": "assets", "font": "/PRIVATE/font.ttc",
+ "score_font": "/PRIVATE/score-bold-italic.ttf", "timer_font": "/PRIVATE/timer-regular.ttf"}
+```
+
+- **双人**：画动画版比分条，压在礼物特效之上。
+- **多人（4至9人）**：4人两列，5至9人三列。每格左下是分数，右下是昵称，白字细描边、无底色；自己固定在左上，其余按平台名单顺序从左到右、从上到下。分数一万以上写成 `1.7W`（向下截断），一百万以上写 `100W`。宫格垫在特效下面。首次用于新的人数时，抽一张大图把各格画面与对应主播核对一遍。
+- 分数每次变化更新一次。场景中途画幅改变时拒绝，不按单一位置硬画。
+
+## 双人 PK 单独渲染
 
 用户要求沿用已认可的 PK 动画版本时，先查历史会话和那版 `plan.json`，复用其中 `style_assets`、`font`、`score_font`、`timer_font` 并核对对应 SHA256。**省略 `--style-assets` 会走基础渐变条，不包含原网页流动箭头、交界光效和胜负表情；基础条不能作为动画版的等价替代。** 沿用既有 CLI 参数即可，不需要新建渲染框架或修改默认基础模式。
 

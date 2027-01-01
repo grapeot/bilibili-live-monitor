@@ -78,7 +78,7 @@ bili-live gift-render render --base /PRIVATE/prepared/prepared.mkv --at 30 \
 ### 事件素材抓取与绑定校验
 
 - 事件 ID 来自 `gift-render events`，须属于所选场次和房间。
-- 只支持有平台时间的 `GUARD_BUY`，按房间、UID、平台时间、`gift_id`、数量、`guard_level` 匹配唯一 `USER_TOAST_MSG_V2`，从 `ship_effect_id` 获取动画号，不从礼物号或昵称猜测。绑定缺失、多义、未支持素材均拒绝。
+- 只支持有平台时间的 `GUARD_BUY`，按房间、UID、平台时间、`gift_id`、数量、`guard_level` 匹配唯一 `USER_TOAST_MSG_V2`，从 `ship_effect_id` 获取动画号，为0时用同一消息的 `room_gift_effect_id`，不从礼物号或昵称猜测。绑定缺失、多义、未支持素材均拒绝。
 - 抓取事件素材（亦可用 `--cdp-url` 代替 `--catalog`，只读已经打开且唯一的该房页面）：
 
 ```bash
@@ -140,6 +140,29 @@ bili-live gift-render batch-render --plan /PRIVATE/batch.json --output /PRIVATE/
 bili-live gift-render batch-verify --output /PRIVATE/result
 ```
 
+### 按价值取件、排队与放大
+
+```bash
+# 取全场单条1000元以上的礼物：叠加动画依次排队、放大30%、带PK界面。
+bili-live gift-render batch-plan --session /PRIVATE/session --cache /PRIVATE/cache \
+  --catalog /PRIVATE/catalog.json --font /PRIVATE/font.ttf --canvas 1920x1080 \
+  --before 0 --after 0.5 --min-value 1000 --trim-borders \
+  --pk-profile /PRIVATE/pk_style/profile.json \
+  --burned-in 42=5.5,20.5 --prepared /PRIVATE/prepared > /PRIVATE/batch.json
+```
+
+- **重叠依次排队**：`--overlap queue`（默认）按赠送时间先后播放，前一个结束后下一个开始，底片与声音始终只向前走一遍，不为后面的礼物跳回去重播；顺延秒数写进各特效的 `delay`。需要同时叠加时用 `--overlap simultaneous`，并用 `--event-region` 摆开。排队位置是剪辑安排，不代表历史网页的实际播放时刻。
+- **放大**：`--effect-scale` 默认1.3，相对等比放入画面的尺寸；按动画可见内容限高，不会把内容放出画面上下边。单件 `plan/render` 同样支持。
+- **价值下限**：`--min-value` 按单条礼物的金额（元）筛，多月大航海按总额算；低于下限的记 `below_min_value`，不算缺失。缺价格的条目不会被当成低价丢掉。给了下限时，盲盒开出的高价结果按它自己的动画单独渲染，不重建整批开盒，汇报时要说明。`--exclude-event ID` 用于另行处理的事件。
+- **原片已带特效**：先看原片，主播端已把动画渲染进直播流的礼物用 `--burned-in ID=起,止`（相对送礼时刻的秒数，可为负）。该段直接取原片，不再叠加，也无法放大；排队会避开它。覆盖清单记 `shown_in_source`。判断方法：对送礼后约30秒每秒抽一帧拼成时间条，和礼物动画素材逐段对照，起止各留约0.5秒。多个礼物的动画可能排在同一段里，允许窗口重叠。主播端连送时可能少播或截短，按原片实际情况登记，不补。
+- **解码副本**：原片需要 `prepare` 时，把输出目录用 `--prepared` 交给批次计划，可重复。片内切换过画幅时，初始参数只能解切换前的画面；要用切换后的部分时加 `prepare --parameters final`。
+- **归档黑边**：混合画幅归档把较小画面居中补黑边。`--trim-borders` 只裁掉恰好居中的5:4或16:9补边，其他黑边一律不动。
+
+### PK 界面与图层顺序
+
+- 场景内有可见 PK 时，必须给 `--pk-profile` 或 `--no-pk`，否则拒绝，避免悄悄漏画。双人画比分条，4至9人画宫格；档案格式、座位规则见 [PK 子 skill](pk-bar.md)。
+- 图层从下到上：录像、多人宫格、礼物特效、双人比分条。底片、特效与 PK 在同一次编码里合成。
+
 ### 去重、连续场景与验收规则
 
 - **尾段盘点与显式纳入**：默认`events`及`batch-plan`仍以冻结cutoff划定场次，但在`recorded_tail.events`单独报告同一连续录制内的后续礼物。需要纳入时用`batch-plan --include-recorded-tail`；尾段舰长/盲盒的`fetch-event`及单事件`plan/render`也须带该选项。此选项不修改生产场次或清单。范围从cutoff左侧录制建立，只延伸同run_group/run_start、无缺口或重叠的连续分片；新run在cutoff开始时也不能视作旧场尾段。完整动画及前后文越过录制边界时拒绝，不截短或跨场取片；计划和验证结果保留尾段选择及候选清单。
@@ -159,7 +182,7 @@ bili-live gift-render batch-verify --output /PRIVATE/result
 - **主播端特效已烧录**：互动玩法礼物可能由主播电脑渲染进直播流。先检查送礼后足够长的原录像，不因普通目录 `effectId=0` 就断言没有特效。动画可受传输延迟和队列影响；逐段看实际起止，不对整场套固定延迟、不重复叠加随机动画。将人工确认的原片窗口与普通特效窗口取并集，保留连续音轨，并单独登记原画面覆盖与叠加覆盖。
 - **目录版本与事件快照**：礼物 ID 可复用，名称和特效可变。优先核实事件原始 `gift_info` 的图片及动画 ID；最新目录不证明历史版本。目录支持 `data.list` 的 giftConfig 蛇形字段，并可在同一快照的顶层 `effects` 提供另行核实的特效清单；没有特效清单时仍拒绝定位动画。保留来源和固定版本，不覆盖旧目录。
 - **PK 与剪辑时钟**：对每个连续场景先用该场景的 `source_at` 运行 `pk-bar plan/render/verify`，再拼接。用户要求沿用动画版时，按 [PK 子 skill](pk-bar.md) 读取已验收计划，显式传 `--style-assets`、`--score-font`、`--timer-font` 并核对字体和素材指纹；不传样式会退回基础条。不能把已经去掉空档的总合集套一条连续直播墙钟。非比赛连线界面需要人工确认边界；缺状态不猜比分。合成末端重新 `fps=30`，验证最终帧数、音轨、完整解码及多时刻动画预览。
-- **缺帧定格须显式选择**：默认缺口仍拒绝。用户授权后可制作独立 CFR 定格副本，保留原时间跨度，音频只按实际可用样本和时间戳处理；记录缺口和处理方式。不得静默改变原片或把人工补片称作完整原录像。
+- **缺帧定格须显式选择**：默认缺口仍拒绝。做法是取缺口或损坏段之前最后一张完好画面做成固定30fps底片，画面角落标“原录像定格”，有录音就保留、没有就静音，再用 `--base` 单独渲染，按时间顺序接回总片；批次里用 `--exclude-event` 排除该事件。用户授权后可制作独立 CFR 定格副本，保留原时间跨度，音频只按实际可用样本和时间戳处理；记录缺口和处理方式。不得静默改变原片或把人工补片称作完整原录像。
 - **盲盒独立结果动画**：只渲染结果动画不等于完整重建开盒批次。可将已核对的独立结果作为明确标注的补充展示，但仍保留批次未完整重建状态，不绕过结果检查或伪称覆盖全部开盒效果。
 
 - **旧归档画幅冲突**：历史回执出现容器尺寸与 coded 尺寸不同。缺少新版证据时，须显式给出已确认的 `--base-display-aspect`，不能靠可解码判断比例正确。校正归档显示比例不等于重新解码原始 H.264 或恢复丢失细节。
