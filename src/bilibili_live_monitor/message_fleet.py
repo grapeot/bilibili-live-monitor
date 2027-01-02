@@ -119,7 +119,8 @@ class MessageStore:
             except (OSError, ValueError):
                 LOG.warning('无法读取纯消息库上次有效的存储配置')
             self.reload_policy(persist=True)
-        self.db = sqlite3.connect(path, timeout=2)
+        # 清理命令在另一个进程里持锁；等不到锁会让整个采集进程退出，所以留足余量。
+        self.db = sqlite3.connect(path, timeout=15)
         try:
             tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             app_id = self.db.execute('PRAGMA application_id').fetchone()[0]
@@ -182,7 +183,8 @@ class MessageStore:
             self.reload_policy()
             with self.db:
                 self.db.execute('DELETE FROM message_raw WHERE id IN (SELECT id FROM message_raw '
-                                'WHERE received<? ORDER BY received LIMIT 10000)', (now - RAW_TTL,))
+                                'WHERE received<? AND id<(SELECT MAX(id) FROM message_raw) '
+                                'ORDER BY received LIMIT 10000)', (now - RAW_TTL,))
             pages = self.db.execute('PRAGMA page_count').fetchone()[0]
             free = self.db.execute('PRAGMA freelist_count').fetchone()[0]
             size = self.db.execute('PRAGMA page_size').fetchone()[0]
@@ -395,7 +397,11 @@ def import_rows(path: Path, source: Path) -> dict:
 
 
 def prune_rows(path: Path, source: int, through: int, older_than: float, batch: int = 2000) -> int:
-    """删除已确认导入且早于 older_than 的消息；小批提交，让采集进程能及时拿到写锁。"""
+    """删除已确认导入且早于 older_than 的消息；小批提交，让采集进程能及时拿到写锁。
+
+    按 received 排序以走 message_expiry 索引，否则最后一批会持写锁扫描全部保留行。
+    始终保留 ID 最大的一行：表被删空后 SQLite 会从 1 重新分配 ID，增量导入会因此漏数据。
+    """
     deleted = 0
     with closing(sqlite3.connect(path, timeout=10)) as db:
         if (db.execute('PRAGMA application_id').fetchone()[0] != APP_ID
@@ -404,7 +410,8 @@ def prune_rows(path: Path, source: int, through: int, older_than: float, batch: 
         while True:
             with db:
                 count = db.execute('DELETE FROM message_raw WHERE id IN (SELECT id FROM message_raw '
-                                   'WHERE id<=? AND received<? ORDER BY id LIMIT ?)',
+                                   'WHERE id<=? AND received<? AND id<(SELECT MAX(id) FROM message_raw) '
+                                   'ORDER BY received LIMIT ?)',
                                    (through, older_than, batch)).rowcount
             deleted += count
             if count < batch:

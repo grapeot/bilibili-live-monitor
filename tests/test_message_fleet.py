@@ -238,6 +238,8 @@ def test_incremental_export_import_and_confirmed_prune(tmp_path):
         store.packet('123456', {'cmd': 'DANMU_MSG', 'n': 5})
         store.flush()
         assert [r[0] for r in store.db.execute('SELECT id FROM message_raw ORDER BY id')] == [5, 6]
+        assert prune_rows(remote, receipt['source'], 6, 1e12) == 1
+        assert store.db.execute('SELECT id FROM message_raw').fetchall() == [(6,)]
         with pytest.raises(ValueError, match='拒绝清理'):
             prune_rows(remote, receipt['source'] + 1, 6, 1e12)
     with closing(sqlite3.connect(local)) as db:
@@ -270,3 +272,13 @@ def test_import_rejects_gap_replaced_source_and_truncated_file(tmp_path):
         import_rows(local, dump)
     with closing(sqlite3.connect(local)) as db:
         assert db.execute('SELECT COUNT(*) FROM message_raw').fetchone() == (1,)
+
+
+def test_prune_lookup_uses_time_index(tmp_path):
+    path = tmp_path / 'messages.db'
+    store = MessageStore(path)
+    with closing(store.db):
+        detail = store.db.execute('EXPLAIN QUERY PLAN SELECT id FROM message_raw WHERE id<=? AND received<? '
+                                  'AND id<(SELECT MAX(id) FROM message_raw) ORDER BY received LIMIT ?',
+                                  (10, 1.0, 5)).fetchall()
+        assert any('message_expiry' in row[-1] for row in detail)
