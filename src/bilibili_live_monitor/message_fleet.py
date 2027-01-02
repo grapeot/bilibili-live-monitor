@@ -3,9 +3,11 @@
 import argparse
 import asyncio
 import fcntl
+import gzip
 import json
 import logging
 import os
+import secrets
 import signal
 import sqlite3
 import time
@@ -26,6 +28,9 @@ APP_ID = 0x424D5347
 TABLES = {'message_rooms', 'message_raw', 'message_connections', 'message_worker'}
 RAW_TTL = 30 * 86400
 GIB = 1024 ** 3
+# 全站广播：完整连接每 30 秒收到一条，降级连接几乎收不到。只记到达时间，用来核对到达率。
+BROADCAST = 'STOP_LIVE_ROOM_LIST'
+EXPORT_FORMAT = 'message-fleet-export-v1'
 ALERT_COOLDOWN = 12 * 3600
 ALERT_SEND_TIMEOUT = 120
 WAL_BUDGET = 512 * 1024 ** 2
@@ -122,6 +127,9 @@ class MessageStore:
                 raise ValueError('拒绝写入非纯消息库')
             self.db.execute('PRAGMA journal_mode=WAL')
             self.db.executescript(f'BEGIN; {SCHEMA} PRAGMA application_id={APP_ID}; COMMIT;')
+            # 库的身份。增量导入靠它识别采集端换了新库，避免把两套自增 ID 混在一起。
+            if self.db.execute('PRAGMA user_version').fetchone()[0] == 0:
+                self.db.execute(f'PRAGMA user_version={secrets.randbelow(2 ** 31 - 1) + 1}')
         except BaseException:
             self.db.close()
             raise
@@ -159,7 +167,9 @@ class MessageStore:
         if self.storage_full:
             return
         cmd = str(packet.get('cmd') or '').split(':', 1)[0]
-        if cmd not in KEEP and cmd != 'DANMU_MSG':
+        if cmd == BROADCAST:
+            packet = {}
+        elif cmd not in KEEP and cmd != 'DANMU_MSG':
             return
         self.pending.append((room, received if received is not None else time.time(), cmd,
                              json.dumps(packet, ensure_ascii=False, separators=(',', ':'))))
@@ -188,7 +198,7 @@ class MessageStore:
         stats = defaultdict(lambda: [0, 0, 0, 0.0])
         for room, received, cmd, _ in self.pending:
             row = stats[room]
-            row[0] += 1
+            row[0] += cmd != BROADCAST
             row[1] += cmd == 'DANMU_MSG'
             row[2] += cmd in ('SEND_GIFT', 'SEND_GIFT_V2', 'GUARD_BUY', 'SUPER_CHAT_MESSAGE')
             row[3] = max(row[3], received)
@@ -282,7 +292,7 @@ def replay(path: Path, room: str, start: float, stop: float, warehouse: Path | N
     with closing(open_readonly_sqlite(path)) as db:
         raw = [(i, iso(t), cmd, json.loads(payload)) for i, t, cmd, payload in db.execute('''
             SELECT id,received,command,payload FROM message_raw WHERE room_id=? AND received>=?
-            AND received<=? ORDER BY id LIMIT 200001''', (room, start - 60, stop + 60))]
+            AND received<=? AND command<>? ORDER BY id LIMIT 200001''', (room, start - 60, stop + 60, BROADCAST))]
     if len(raw) > 200000:
         raise ValueError('消息过多，请缩小回放窗口')
     local = {}
@@ -330,6 +340,76 @@ def replay(path: Path, room: str, start: float, stop: float, warehouse: Path | N
                 uid, basis = event['inferred_uid'], event['inference_method']
             event.update(resolved_uid=uid, resolution_basis=basis)
     return events
+
+
+def export_rows(path: Path, after: int, limit: int, output: Path) -> dict:
+    """只读导出 ID 大于 after 的消息；房间与连接表较小，每次整表附带。"""
+    with closing(open_readonly_sqlite(path)) as db:
+        db.execute('BEGIN')
+        rows = db.execute('SELECT id,room_id,received,command,payload FROM message_raw WHERE id>? ORDER BY id LIMIT ?',
+                          (after, limit)).fetchall()
+        meta = {'format': EXPORT_FORMAT, 'source': db.execute('PRAGMA user_version').fetchone()[0],
+                'after': after, 'last': rows[-1][0] if rows else after, 'count': len(rows),
+                'worker': db.execute('SELECT heartbeat,paused_until,storage_full FROM message_worker').fetchone(),
+                'rooms': db.execute('SELECT * FROM message_rooms').fetchall(),
+                'connections': db.execute('SELECT * FROM message_connections').fetchall()}
+    partial = output.with_name(output.name + '.partial')
+    with gzip.open(partial, 'wt', encoding='utf-8', compresslevel=6) as stream:
+        for item in (meta, *rows):
+            stream.write(json.dumps(item, ensure_ascii=False, separators=(',', ':')) + '\n')
+    os.replace(partial, output)
+    return {key: meta[key] for key in ('source', 'after', 'last', 'count', 'worker')}
+
+
+def import_rows(path: Path, source: Path) -> dict:
+    """按原 ID 幂等导入；来源库不符、ID 断档或行数不符时整批回滚。"""
+    with gzip.open(source, 'rt', encoding='utf-8') as stream:
+        meta = json.loads(next(stream))
+        rows = [json.loads(line) for line in stream]
+    if (meta.get('format') != EXPORT_FORMAT or len(rows) != meta['count']
+            or (rows[-1][0] if rows else meta['after']) != meta['last']):
+        raise ValueError('导出文件不完整或格式不符')
+    fresh = not path.exists()
+    store = MessageStore(path)
+    with closing(store.db) as db:
+        if fresh:
+            db.execute(f"PRAGMA user_version={int(meta['source'])}")
+        elif db.execute('PRAGMA user_version').fetchone()[0] != meta['source']:
+            raise ValueError('采集端已换新库，请导入到新的本地库')
+        newest = db.execute('SELECT COALESCE(MAX(id),0) FROM message_raw').fetchone()[0]
+        if meta['after'] > newest:
+            raise ValueError(f"增量不连续：本地到 {newest}，文件从 {meta['after']} 之后开始")
+        with db:
+            before = db.total_changes
+            db.executemany('INSERT OR IGNORE INTO message_raw VALUES(?,?,?,?,?)', rows)
+            added = db.total_changes - before
+            db.executemany('INSERT OR REPLACE INTO message_rooms VALUES(?,?,?,?,?,?,?,?,?)', meta['rooms'])
+            db.executemany('INSERT OR REPLACE INTO message_connections VALUES(?,?,?,?,?)', meta['connections'])
+            if meta['worker']:
+                db.execute('INSERT OR REPLACE INTO message_worker VALUES(1,?,?,?)', meta['worker'])
+            stored = db.execute('SELECT COUNT(*) FROM message_raw WHERE id>? AND id<=?',
+                                (meta['after'], meta['last'])).fetchone()[0]
+            if stored != meta['count']:
+                raise ValueError(f"导入后行数不符：应有 {meta['count']}，实有 {stored}")
+    return {'last': max(newest, meta['last']), 'count': meta['count'], 'added': added}
+
+
+def prune_rows(path: Path, source: int, through: int, older_than: float, batch: int = 2000) -> int:
+    """删除已确认导入且早于 older_than 的消息；小批提交，让采集进程能及时拿到写锁。"""
+    deleted = 0
+    with closing(sqlite3.connect(path, timeout=10)) as db:
+        if (db.execute('PRAGMA application_id').fetchone()[0] != APP_ID
+                or db.execute('PRAGMA user_version').fetchone()[0] != source):
+            raise ValueError('拒绝清理：不是确认导入时的那个纯消息库')
+        while True:
+            with db:
+                count = db.execute('DELETE FROM message_raw WHERE id IN (SELECT id FROM message_raw '
+                                   'WHERE id<=? AND received<? ORDER BY id LIMIT ?)',
+                                   (through, older_than, batch)).rowcount
+            deleted += count
+            if count < batch:
+                return deleted
+            time.sleep(0.05)
 
 
 async def collect(store, rooms, client, *, poll_seconds=45, active_limit=300):
@@ -442,6 +522,20 @@ def main():
     run.add_argument('--storage-config', type=Path, help='private JSON configuration, hot reloaded')
     run.add_argument('--active-limit', type=int, default=300)
     run.add_argument('--seconds', type=int, help='bounded test run')
+    run.add_argument('--handshake-interval', type=float, default=2.5, help='两次建连之间的最短秒数')
+    export = sub.add_parser('export', help='只读导出增量消息')
+    export.add_argument('--database', type=Path, required=True)
+    export.add_argument('--after', type=int, default=0)
+    export.add_argument('--limit', type=int, default=100000)
+    export.add_argument('--output', type=Path, required=True)
+    load = sub.add_parser('import', help='幂等导入增量消息')
+    load.add_argument('--database', type=Path, required=True)
+    load.add_argument('--input', type=Path, required=True)
+    prune = sub.add_parser('prune', help='清理已确认导入的旧消息')
+    prune.add_argument('--database', type=Path, required=True)
+    prune.add_argument('--source', type=int, required=True, help='导出回执里的 source')
+    prune.add_argument('--through', type=int, required=True, help='已确认导入的最大 ID')
+    prune.add_argument('--older-than-hours', type=float, default=72)
     select = sub.add_parser('shortlist')
     select.add_argument('--rank-db', type=Path, required=True)
     select.add_argument('--limit', type=int, default=300)
@@ -459,6 +553,19 @@ def main():
             for row in json.loads(args.exclude.read_text())['rooms']:
                 excluded.update(int(row[k]) for k in ('room_id', 'short_room_id', 'capture_room_id') if row.get(k))
         print(json.dumps(shortlist(args.rank_db, args.limit, excluded)))
+    elif args.action == 'export':
+        if args.after < 0 or args.limit < 1:
+            parser.error('导出范围不合法')
+        os.umask(0o077)
+        print(json.dumps(export_rows(args.database, args.after, args.limit, args.output)))
+    elif args.action == 'import':
+        os.umask(0o077)
+        print(json.dumps(import_rows(args.database, args.input)))
+    elif args.action == 'prune':
+        if args.older_than_hours < 0:
+            parser.error('保留时长不合法')
+        print(json.dumps({'deleted': prune_rows(args.database, args.source, args.through,
+                                                time.time() - args.older_than_hours * 3600)}))
     elif args.action == 'replay':
         rows = replay(args.database, args.room, epoch(args.start), epoch(args.stop), args.warehouse)
         print(json.dumps({'events': Counter(e['kind'] for e in rows), 'gift_resolution': Counter(
@@ -468,7 +575,8 @@ def main():
         if (not rooms or len(rooms) > 300 or len(rooms) != len({r for r, _ in rooms})
                 or not all(r.isascii() and r.isdigit() and r == str(int(r)) and int(r) > 0
                            and type(n) is int and n >= 2 for r, n in rooms)
-                or not 1 <= args.active_limit <= 300 or (args.seconds is not None and args.seconds <= 0)):
+                or not 1 <= args.active_limit <= 300 or (args.seconds is not None and args.seconds <= 0)
+                or not 0.5 <= args.handshake_interval <= 300):
             parser.error('房号或运行上限不合法')
         args.database = args.database.resolve()
         if args.database.parent.stat().st_mode & 0o077:
@@ -476,7 +584,7 @@ def main():
         os.umask(0o077)
 
         async def run_worker():
-            client = DirectClient()
+            client = DirectClient(handshake_interval=args.handshake_interval)
             store = MessageStore(args.database, args.storage_config)
             task = asyncio.current_task()
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)

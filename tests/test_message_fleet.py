@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import sqlite3
 import time
@@ -15,6 +16,9 @@ from bilibili_live_monitor.message_fleet import (
     MessageStore,
     collect,
     dashboard,
+    export_rows,
+    import_rows,
+    prune_rows,
     replay,
     shortlist,
 )
@@ -197,3 +201,72 @@ async def test_fleet_batch_failure_then_refusal(tmp_path):
     reopened = MessageStore(path)
     with closing(reopened.db):
         assert reopened.paused_until > time.time()
+
+
+def test_broadcast_is_kept_as_arrival_marker_only(tmp_path):
+    store = MessageStore(tmp_path / 'messages.db')
+    with closing(store.db):
+        store.configure([('123456', 2)])
+        store.packet('123456', {'cmd': 'STOP_LIVE_ROOM_LIST', 'data': {'room_id_list': [1, 2]}})
+        store.packet('123456', {'cmd': 'DANMU_MSG'})
+        store.packet('123456', {'cmd': 'NOTICE_MSG'})
+        store.flush()
+        assert store.db.execute('SELECT command,payload FROM message_raw ORDER BY id').fetchall() == [
+            ('STOP_LIVE_ROOM_LIST', '{}'), ('DANMU_MSG', '{"cmd":"DANMU_MSG"}')]
+        assert store.db.execute('SELECT packets FROM message_rooms').fetchone() == (1,)
+
+
+def test_incremental_export_import_and_confirmed_prune(tmp_path):
+    remote, local = tmp_path / 'remote.db', tmp_path / 'local.db'
+    first, second = tmp_path / '1.gz', tmp_path / '2.gz'
+    store = MessageStore(remote)
+    with closing(store.db):
+        store.configure([('123456', 2)])
+        connection = store.open_connection('123456')
+        for n in range(5):
+            store.packet('123456', {'cmd': 'DANMU_MSG', 'n': n}, received=100.0 + n)
+        store.flush()
+        receipt = export_rows(remote, 0, 3, first)
+        assert (receipt['last'], receipt['count']) == (3, 3)
+        assert import_rows(local, first) == {'last': 3, 'count': 3, 'added': 3}
+        assert import_rows(local, first)['added'] == 0
+        store.close_connection(connection, 'disconnected')
+        receipt = export_rows(remote, 3, 100, second)
+        assert import_rows(local, second) == {'last': 5, 'count': 2, 'added': 2}
+        # 只删确认过且足够旧的行；采集进程仍可继续写。
+        assert prune_rows(remote, receipt['source'], 4, 103.5, batch=1) == 4
+        store.packet('123456', {'cmd': 'DANMU_MSG', 'n': 5})
+        store.flush()
+        assert [r[0] for r in store.db.execute('SELECT id FROM message_raw ORDER BY id')] == [5, 6]
+        with pytest.raises(ValueError, match='拒绝清理'):
+            prune_rows(remote, receipt['source'] + 1, 6, 1e12)
+    with closing(sqlite3.connect(local)) as db:
+        assert db.execute('SELECT COUNT(*) FROM message_raw').fetchone() == (5,)
+        assert db.execute('SELECT reason FROM message_connections').fetchone() == ('disconnected',)
+
+
+def test_import_rejects_gap_replaced_source_and_truncated_file(tmp_path):
+    def build(name):
+        store = MessageStore(tmp_path / name)
+        with closing(store.db):
+            store.configure([('123456', 2)])
+            for n in range(4):
+                store.packet('123456', {'cmd': 'DANMU_MSG', 'n': n})
+            store.flush()
+        return tmp_path / name
+    remote, other, local, dump = build('a.db'), build('b.db'), tmp_path / 'local.db', tmp_path / 'x.gz'
+    export_rows(remote, 0, 1, dump)
+    import_rows(local, dump)
+    export_rows(remote, 2, 10, dump)
+    with pytest.raises(ValueError, match='不连续'):
+        import_rows(local, dump)
+    export_rows(other, 1, 10, dump)
+    with pytest.raises(ValueError, match='新库'):
+        import_rows(local, dump)
+    export_rows(remote, 1, 10, dump)
+    lines = gzip.decompress(dump.read_bytes()).splitlines(keepends=True)
+    dump.write_bytes(gzip.compress(b''.join(lines[:-1])))
+    with pytest.raises(ValueError, match='不完整'):
+        import_rows(local, dump)
+    with closing(sqlite3.connect(local)) as db:
+        assert db.execute('SELECT COUNT(*) FROM message_raw').fetchone() == (1,)
